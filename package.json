@@ -1,0 +1,23 @@
+{
+  "name": "benson-shipment-notifications",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sends FedEx shipment status notifications (email, and SMS for Bilt) for Benson Integrated Marketing Solutions.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "db:migrate": "node --env-file-if-exists=.env src/db/migrate.js",
+    "import": "node --env-file-if-exists=.env src/import/cli.js",
+    "track": "node --env-file-if-exists=.env src/tracking/cli.js",
+    "send": "node --env-file-if-exists=.env src/email/cli.js",
+    "email:preview": "node --env-file-if-exists=.env src/email/preview.js",
+    "fedex:test": "node --env-file=.env scripts/fedex-track-test.mjs",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "fast-xml-parser": "^5.12.1"
+  }
+}

@@ -1,0 +1,110 @@
+// Settings come from environment variables (see .env.example).
+// Values that are only needed by one part of the app are checked where they are used.
+// Invalid values stop the app at start-up with a clear message, rather than being guessed.
+import { DEFAULT_EVENTS, parseEventList } from "./notifications/events.js";
+import { isEmailAddress } from "./email/format.js";
+
+export const config = {
+  databaseFile: process.env.DATABASE_FILE || "data/app.db",
+  importDir: process.env.IMPORT_DIR || "data/inbox",
+  // A file in the inbox changed less than this long ago may still be being written: wait.
+  importSettleSeconds: numberSetting("IMPORT_SETTLE_SECONDS", 30, { max: 3600 }),
+  fedex: {
+    baseUrl: urlSetting("FEDEX_BASE_URL", "https://apis-sandbox.fedex.com"),
+    apiKey: process.env.FEDEX_API_KEY,
+    secretKey: process.env.FEDEX_SECRET_KEY,
+  },
+  tracking: {
+    // Don't check the same package more often than this (0 = check every run).
+    minIntervalMinutes: numberSetting("TRACK_MIN_INTERVAL_MINUTES", 60, { max: 1440 }),
+    // Stop tracking packages still not delivered after this many days.
+    maxAgeDays: numberSetting("TRACK_MAX_AGE_DAYS", 30, { min: 1, max: 365 }),
+    // Most packages checked in one run (30 per FedEx request).
+    maxPerRun: numberSetting("TRACK_MAX_PER_RUN", 10_000, { min: 1, max: 100_000 }),
+  },
+  notifications: {
+    // Default events per channel; an account can list its own. Pending Benson's approval.
+    emailEvents: eventSetting("NOTIFY_EMAIL_EVENTS"),
+    smsEvents: eventSetting("NOTIFY_SMS_EVENTS"),
+    // A FedEx status older than this when first seen is recorded but not announced (0 = no limit).
+    maxEventAgeHours: numberSetting("NOTIFY_MAX_EVENT_AGE_HOURS", 48, { max: 8760 }),
+  },
+  email: {
+    // off: nothing is sent (emails stay queued). live: `npm run send` sends through SendGrid.
+    mode: choiceSetting("EMAIL_MODE", "off", ["off", "live"]),
+    sendgridApiKey: process.env.SENDGRID_API_KEY,
+    from: emailSetting("EMAIL_FROM"),
+    fromName: process.env.EMAIL_FROM_NAME?.trim() || "Benson Integrated Marketing Solutions",
+    replyTo: emailSetting("EMAIL_REPLY_TO"),
+    // Testing: every email goes to this address instead (the subject says who it was for).
+    redirectTo: emailSetting("EMAIL_REDIRECT_TO"),
+    // An email still waiting after this many hours is skipped, not sent late (0 = no limit).
+    maxQueuedHours: numberSetting("EMAIL_MAX_QUEUED_HOURS", 48, { max: 8760 }),
+    maxPerRun: numberSetting("EMAIL_MAX_PER_RUN", 1000, { min: 1, max: 100_000 }),
+    maxAttempts: numberSetting("EMAIL_MAX_ATTEMPTS", 5, { min: 1, max: 20 }),
+    // Benson's approved logo image (PNG, https). Without it a text stand-in is drawn.
+    logoUrl: urlSetting("EMAIL_LOGO_URL", null, "https://yourbenson.com/logo.png"),
+    // Shown in the footer as "Email your Benson Account Team" when set.
+    accountTeamEmail: emailSetting("EMAIL_ACCOUNT_TEAM_ADDRESS"),
+  },
+};
+
+/** Throw a clear error if a required setting is missing. */
+export function requireSetting(value, name) {
+  if (!value) throw new Error(`Missing setting ${name}. Add it to .env (see .env.example).`);
+  return value;
+}
+
+/** A whole number from min to max; unset or empty = the default. */
+function numberSetting(name, fallback, { min = 0, max }) {
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`Setting ${name} must be a whole number from ${min} to ${max} (got "${raw}"). See .env.example.`);
+  }
+  return n;
+}
+
+/** An https URL (http only for this computer, e.g. a test server), without a trailing slash. */
+function urlSetting(name, fallback, example = "https://apis.fedex.com") {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  let url;
+  try { url = new URL(raw); } catch { url = null; }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url?.hostname);
+  if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && local))) {
+    throw new Error(`Setting ${name} must be a full https:// address, e.g. ${example} (got "${raw}").`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
+/** One of a fixed list of words (case-insensitive); unset or empty = the default. */
+function choiceSetting(name, fallback, choices) {
+  const raw = process.env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (!choices.includes(raw)) {
+    throw new Error(`Setting ${name} must be one of: ${choices.join(", ")} (got "${process.env[name]}").`);
+  }
+  return raw;
+}
+
+/** An optional plain email address (name@example.com); unset or empty = null. */
+function emailSetting(name) {
+  const raw = process.env[name]?.trim();
+  if (!raw) return null;
+  if (!isEmailAddress(raw)) {
+    throw new Error(`Setting ${name} must be a plain email address like name@example.com (got "${raw}").`);
+  }
+  return raw;
+}
+
+function eventSetting(name) {
+  const raw = process.env[name];
+  if (raw == null) return [...DEFAULT_EVENTS];
+  try {
+    return parseEventList(raw, { strict: true }); // empty = no events on that channel
+  } catch (err) {
+    throw new Error(`Setting ${name}: ${err.message}`);
+  }
+}

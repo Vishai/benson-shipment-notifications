@@ -1,0 +1,18 @@
+.env
+.env.*
+!.env.example
+node_modules/
+# Local database (contains customer details)
+data/
+*.db
+*.db-wal
+*.db-shm
+# Client documents and Pace samples: real customer details, keep out of any repo
+client-docs/
+*.pdf
+# Private project notes (client emails, internal decisions) and AI-assistant instructions
+knowledge-base/
+CLAUDE.md
+# Personal tooling
+.mcp.json
+tools/

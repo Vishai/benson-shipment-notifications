@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fake data in the layout of a Pace JobShipment export. No real customer details. -->
+<import><!--All the Data Objects needs to be wrapped under  import element.-->
+<JobShipments>
+  <!-- 1. Normal FedEx shipment, two boxes, one tracking number -->
+  <JobShipment><!--<uom>String</uom>--><id>1001</id><job>5001</job><date>2026-12-02</date><promiseDate>2026-11-23</promiseDate>
+    <trackingNumber>000123456789</trackingNumber><name>Example Office</name><address1>1 Main St</address1>
+    <city>Atlanta</city><state>GA</state><zip>30301</zip><email>office@example.com</email>
+    <contactFirstName>Pat</contactFirstName><contactLastName>Sample</contactLastName><phone>(404) 555-0100</phone>
+    <shipVia>10</shipVia><shipped>true</shipped><shipmentDeleted>false</shipmentDeleted>
+    <!--<accountNumber>String</accountNumber>--><dsfShippingDetailID>7001</dsfShippingDetailID>
+    <lastModified>2026-12-02 16:34:45.0</lastModified>
+    <Cartons>
+      <Carton><id>9001</id><shipment>1001</shipment><count>1</count></Carton>
+      <Carton><id>9002</id><shipment>1001</shipment><count>1</count></Carton>
+    </Cartons>
+  </JobShipment>
+  <!-- 2. Bilt-style shipment with a mobile number -->
+  <JobShipment><id>1002</id><job>5002</job><trackingNumber>000987654321</trackingNumber>
+    <email>buyer@example.com</email><mobilePhone>(404) 555-0199</mobilePhone>
+    <shipVia>10</shipVia><shipped>true</shipped><shipmentDeleted>false</shipmentDeleted>
+    <lastModified>2026-12-02 17:00:00.0</lastModified>
+  </JobShipment>
+  <!-- 3. Deleted shipment -->
+  <JobShipment><id>1003</id><job>5001</job><trackingNumber>000111111111</trackingNumber>
+    <shipVia>10</shipVia><shipped>false</shipped><shipmentDeleted>true</shipmentDeleted>
+    <lastModified>2026-12-02 18:00:00.0</lastModified>
+  </JobShipment>
+  <!-- 4. Not FedEx -->
+  <JobShipment><id>1004</id><job>5001</job><trackingNumber>1Z999AA10123456784</trackingNumber>
+    <shipVia>20</shipVia><shipped>true</shipped><shipmentDeleted>false</shipmentDeleted>
+    <lastModified>2026-12-02 18:00:00.0</lastModified>
+  </JobShipment>
+  <!-- 5. FedEx, no tracking number yet -->
+  <JobShipment><id>1005</id><job>5002</job>
+    <shipVia>10</shipVia><shipped>false</shipped><shipmentDeleted>false</shipmentDeleted>
+    <lastModified>2026-12-02 18:00:00.0</lastModified>
+  </JobShipment>
+</JobShipments>
+<Jobs>
+  <Job><customer>MAIN01</customer><description>DSF Order 100</description><job>5001</job><dsfOrderID>100</dsfOrderID></Job>
+  <Job><customer>BILT01</customer><description>DSF Order 200</description><job>5002</job><dsfOrderID>200</dsfOrderID></Job>
+</Jobs>
+<ShipVias>
+  <ShipVia><id>10</id><provider>5007</provider><description>FedEx Ground</description></ShipVia>
+  <ShipVia><id>20</id><provider>5008</provider><description>UPS Ground</description></ShipVia>
+</ShipVias>
+</import>
