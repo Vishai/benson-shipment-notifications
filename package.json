@@ -13,6 +13,8 @@
     "track": "node --env-file-if-exists=.env src/tracking/cli.js",
     "send": "node --env-file-if-exists=.env src/email/cli.js",
     "email:preview": "node --env-file-if-exists=.env src/email/preview.js",
+    "admin": "node --env-file-if-exists=.env src/admin/cli.js",
+    "admin:user": "node --env-file-if-exists=.env src/admin/users.js",
     "fedex:test": "node --env-file=.env scripts/fedex-track-test.mjs",
     "test": "node --test \"test/**/*.test.js\""
   },

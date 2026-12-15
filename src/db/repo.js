@@ -281,6 +281,20 @@ export function recordSendRetry(db, id, message, maxAttempts) {
   ).get(String(message), now(), maxAttempts, id);
 }
 
+/**
+ * Resend a failed notification (admin console): it goes back to the queue with a fresh attempt
+ * count. The sender still re-checks everything before sending (shipment, account, superseded).
+ * requeued_at restarts the "waited too long" clock.
+ * @returns {boolean} false if it isn't failed (already resent, sent or skipped)
+ */
+export function requeueNotification(db, id) {
+  return db.prepare(
+    `UPDATE notifications
+        SET status = 'pending', attempts = 0, error = NULL, claimed_at = NULL, requeued_at = ?
+      WHERE id = ? AND status = 'failed'`
+  ).run(now(), id).changes === 1;
+}
+
 export function getNotification(db, id) {
   return db.prepare("SELECT * FROM notifications WHERE id = ?").get(id);
 }

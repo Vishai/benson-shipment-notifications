@@ -129,7 +129,8 @@ export function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emai
   if (!packages.length) return { skip: "the shipment's tracking number was removed or replaced before sending" };
 
   if (maxQueuedHours > 0) {
-    const hours = (now - Date.parse(n.created_at)) / 3_600_000;
+    // A resent notification (admin console) counts from when it was resent.
+    const hours = (now - Date.parse(n.requeued_at ?? n.created_at)) / 3_600_000;
     if (hours > maxQueuedHours) {
       return { skip: `waited ${Math.floor(hours)} hours to be sent (limit ${maxQueuedHours}), too late to send` };
     }

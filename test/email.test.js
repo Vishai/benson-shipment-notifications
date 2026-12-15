@@ -347,6 +347,23 @@ test("an email that waited too long (sender off or down) is skipped, not sent la
   assert.equal(noLimit.emails()[0].status, "sent");
 });
 
+test("a failed email resent from the admin console goes out even if it was queued long ago", async () => {
+  const s = setup();
+  s.step("IT");
+  const [n] = s.emails();
+  s.db.prepare("UPDATE notifications SET created_at = ?, status = 'failed', attempts = 5, error = 'HTTP 503' WHERE id = ?")
+    .run(new Date(Date.now() - 72 * 3_600_000).toISOString(), n.id);
+  assert.equal(repo.requeueNotification(s.db, n.id), true);
+  let [row] = s.emails();
+  assert.deepEqual([row.status, row.attempts, row.error], ["pending", 0, null]);
+  assert.ok(row.requeued_at, "resend time recorded");
+  assert.equal(repo.requeueNotification(s.db, n.id), false, "only a failed notification can be resent");
+
+  await runEmailSender(s.db, fakeMailer(), SEND_OPTIONS);
+  [row] = s.emails();
+  assert.equal(row.status, "sent", "the 48 h limit counts from the resend, not from when it was first queued");
+});
+
 test("SendGrid busy or down: kept for the next run, failed after the last attempt, run stops after 3 in a row", async () => {
   const s = setup();
   s.step("IT");

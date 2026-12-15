@@ -1,0 +1,42 @@
+// Start the admin console.
+//   npm run admin        → http://127.0.0.1:8080 (ADMIN_HOST / ADMIN_PORT in .env)
+// On the server, put HTTPS in front of it (e.g. Caddy or nginx) and keep ADMIN_HOST=127.0.0.1.
+import { createServer } from "node:http";
+import { config } from "../config.js";
+import { openDb } from "../db/index.js";
+import { listUsers } from "./auth.js";
+import { createAdminApp } from "./app.js";
+
+const db = openDb(config.databaseFile);
+const app = createAdminApp({
+  db,
+  settings: {
+    sessionHours: config.admin.sessionHours,
+    cookieSecure: config.admin.cookieSecure,
+    emailMode: config.email.mode,
+    redirectTo: config.email.redirectTo,
+    defaults: { email: config.notifications.emailEvents, sms: config.notifications.smsEvents },
+    trackMinIntervalMinutes: config.tracking.minIntervalMinutes,
+  },
+});
+
+const server = createServer(app);
+server.headersTimeout = 20_000;
+server.requestTimeout = 30_000;
+server.listen(config.admin.port, config.admin.host, () => {
+  console.log(`Admin console: http://${config.admin.host}:${config.admin.port}  (database ${config.databaseFile})`);
+  if (!listUsers(db).some(u => u.active)) {
+    console.log("No admin users yet. Create one with:  npm run admin:user -- add <username>");
+  }
+});
+server.on("error", err => {
+  console.error(`Admin console could not start: ${err.message}`);
+  process.exit(1);
+});
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    server.close(() => { db.close(); process.exit(0); });
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
+}

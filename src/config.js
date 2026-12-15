@@ -47,6 +47,15 @@ export const config = {
     // Shown in the footer as "Email your Benson Account Team" when set.
     accountTeamEmail: emailSetting("EMAIL_ACCOUNT_TEAM_ADDRESS"),
   },
+  admin: {
+    // Where the admin console listens. 127.0.0.1 = this computer only (put HTTPS in front on the server).
+    host: process.env.ADMIN_HOST?.trim() || "127.0.0.1",
+    port: numberSetting("ADMIN_PORT", 8080, { min: 1, max: 65535 }),
+    // A sign-in lasts this long, then the user signs in again.
+    sessionHours: numberSetting("ADMIN_SESSION_HOURS", 12, { min: 1, max: 168 }),
+    // Session cookie only sent over HTTPS. Browsers treat http://localhost as secure too.
+    cookieSecure: choiceSetting("ADMIN_COOKIE_SECURE", "on", ["on", "off"]) === "on",
+  },
 };
 
 /** Throw a clear error if a required setting is missing. */
