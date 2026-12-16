@@ -59,7 +59,7 @@ Server `.env` (start from `.env.example`; anything not listed keeps its default)
 | `FEDEX_BASE_URL`, `FEDEX_API_KEY`, `FEDEX_SECRET_KEY` | `https://apis.fedex.com` and the production key |
 | `SENDGRID_API_KEY` | a key with the Mail Send permission only |
 | `EMAIL_FROM` | `no-reply@yourbenson.com` |
-| `EMAIL_REPLY_TO` | empty: each account's reply address applies (admin console) |
+| `EMAIL_REPLY_TO` | empty: replies go to no-reply@, which bounces them (Benson's Microsoft 365 rule) |
 | `EMAIL_MODE`, `EMAIL_REDIRECT_TO` | testing with real shipments: `live` and the tester's address (every email goes there); go-live: `live` and empty. `off` sends nothing |
 | `TRACK_MIN_INTERVAL_MINUTES` | `15` |
 | `ALERT_EMAIL_TO`, `ALERT_INFRA_EMAIL_TO` | who gets every alert; who also gets the server ones (database, disk, backups) |
@@ -214,6 +214,7 @@ longer than `EMAIL_MAX_QUEUED_HOURS`. The current address from Pace is used (sev
 one field all receive it). If SendGrid is busy or down, the email is retried on the next run (up to
 `EMAIL_MAX_ATTEMPTS`); a bad API key stops the run without using up any attempts. For testing with
 real shipments, `EMAIL_REDIRECT_TO` sends everything to one address instead.
-Replies go to the account's reply address (admin console, account page; Bilt starts with
-biltteam@yourbenson.com), else to `EMAIL_REPLY_TO`, else to the from address. A dry run
+Replies go to the account's reply address (admin console, account page), else to
+`EMAIL_REPLY_TO`, else to the from address. Benson wants every reply to bounce, so none is set:
+replies go to no-reply@yourbenson.com, which a Microsoft 365 rule rejects. A dry run
 (`npm run send -- --dry-run`) shows where each email's replies would go.

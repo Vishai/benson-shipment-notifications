@@ -252,7 +252,7 @@ test("accounts: reply address set, checked, shown and cleared", async t => {
   const save = replyTo => b.post(`/accounts/${main.id}`, { name: "Main", email_enabled: "1", email_mode: "default", sms_mode: "default", reply_to: replyTo });
 
   let r = await b.get(`/accounts/${bilt.id}`);
-  assert.match(r.body, /name="reply_to" value="biltteam@yourbenson\.com"/, "Bilt starts with the Bilt Team mailbox");
+  assert.match(r.body, /name="reply_to" value=""/, "Bilt starts with no reply address: replies bounce");
   r = await b.get(`/accounts/${main.id}`);
   assert.match(r.body, /name="reply_to" value=""/);
   assert.match(r.body, /replies go to the sending address \(no-reply@yourbenson\.com\)/);
@@ -269,7 +269,7 @@ test("accounts: reply address set, checked, shown and cleared", async t => {
   assert.equal((await repo.getAccount(app.db, main.id)).replyTo, "service@yourbenson.com");
   r = await b.get("/accounts");
   assert.match(r.body, /replies to service@yourbenson\.com/);
-  assert.match(r.body, /replies to biltteam@yourbenson\.com/);
+  assert.equal(r.body.match(/replies to /g).length, 1, "only the account that has one shows it");
   assert.match((await auth.recentLog(app.db, 1))[0].details, /replies to service@yourbenson\.com, default account$/);
 
   r = await save("");

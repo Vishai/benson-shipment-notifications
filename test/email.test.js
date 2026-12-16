@@ -436,12 +436,13 @@ test("test redirect: everything goes to the test address, the subject says who i
 });
 
 test("replies go to the account's reply address, else EMAIL_REPLY_TO, else the from address", async t => {
-  const replyTo = async (options, { account, change } = {}) => {
+  const replyTo = async (options, { account, accountReplyTo, change } = {}) => {
     const s = await setup(t, { customer_code: account === "Bilt" ? "BILT01" : "MAIN01" });
     const bilt = await repo.getAccountByName(s.db, "Bilt");
     if (account === "Bilt") {
       await repo.mapCustomerCode(s.db, "BILT01", bilt.id);
       await repo.addStaticContact(s.db, bilt.id, { name: "Pat Lee", email: "pat@example.com" });
+      if (accountReplyTo) await repo.updateAccount(s.db, bilt.id, { replyTo: accountReplyTo });
     }
     await s.step("IT");
     await change?.(s);
@@ -453,13 +454,15 @@ test("replies go to the account's reply address, else EMAIL_REPLY_TO, else the f
   const appDefault = { replyTo: "help@yourbenson.com" };
   assert.deepEqual(await replyTo({}), [null], "Main, no app default: no Reply-To, replies go to the from address");
   assert.deepEqual(await replyTo(appDefault), ["help@yourbenson.com"], "Main: the app default");
-  assert.deepEqual(await replyTo(appDefault, { account: "Bilt" }), ["biltteam@yourbenson.com", "biltteam@yourbenson.com"],
-    "Bilt: its own address, for the recipient and the static contact");
+  assert.deepEqual(await replyTo({}, { account: "Bilt" }), [null, null],
+    "Bilt as installed: no Reply-To either, so replies go to no-reply@ and bounce");
+  assert.deepEqual(await replyTo(appDefault, { account: "Bilt", accountReplyTo: "team@yourbenson.com" }),
+    ["team@yourbenson.com", "team@yourbenson.com"], "an account's own address, for the recipient and the static contact");
   assert.deepEqual(await replyTo({}, {
     change: async s => repo.updateAccount(s.db, (await repo.getAccountByName(s.db, "Main")).id, { replyTo: "service@yourbenson.com" }),
   }), ["service@yourbenson.com"], "set after the email was queued: the current address is used");
-  assert.deepEqual(await replyTo({ redirectTo: "brandon@example.com" }, { account: "Bilt" }),
-    ["biltteam@yourbenson.com", "biltteam@yourbenson.com"], "a test redirect keeps the reply address");
+  assert.deepEqual(await replyTo({ redirectTo: "brandon@example.com" }, { account: "Bilt", accountReplyTo: "team@yourbenson.com" }),
+    ["team@yourbenson.com", "team@yourbenson.com"], "a test redirect keeps the reply address");
 
   const s = await setup(t);
   await s.step("IT");

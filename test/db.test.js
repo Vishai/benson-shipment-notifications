@@ -41,8 +41,8 @@ test("migrations run once and are recorded", async t => {
     assert.ok(tables.includes(name), `table ${name} exists`);
   }
   assert.deepEqual(await db.column("SELECT name FROM schema_migrations ORDER BY name"),
-    ["001_schema.sql", "002_operations.sql", "003_account_reply_to.sql"]);
-  assert.equal((await repo.getAccountByName(db, "Bilt")).replyTo, "biltteam@yourbenson.com", "Bilt replies go to the Bilt Team");
+    ["001_schema.sql", "002_operations.sql", "003_account_reply_to.sql", "004_no_reply_address.sql"]);
+  assert.equal((await repo.getAccountByName(db, "Bilt")).replyTo, null, "Bilt: no reply address, replies bounce (004)");
   assert.equal((await repo.getAccountByName(db, "Main")).replyTo, null, "Main: the app default");
 });
 
