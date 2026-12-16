@@ -244,6 +244,44 @@ test("accounts: add, rename, set email/SMS switches and events; duplicates and t
   assert.match(entries[2].details, /Acme Co: email on \[delivered, exception\], texts off \[default/);
 });
 
+test("accounts: reply address set, checked, shown and cleared", async t => {
+  const app = await start(t, { settings: { defaults: { ...SETTINGS.defaults, replyTo: null, from: "no-reply@yourbenson.com" } } });
+  const b = await signedIn(app.base);
+  const main = await repo.getAccountByName(app.db, "Main");
+  const bilt = await repo.getAccountByName(app.db, "Bilt");
+  const save = replyTo => b.post(`/accounts/${main.id}`, { name: "Main", email_enabled: "1", email_mode: "default", sms_mode: "default", reply_to: replyTo });
+
+  let r = await b.get(`/accounts/${bilt.id}`);
+  assert.match(r.body, /name="reply_to" value="biltteam@yourbenson\.com"/, "Bilt starts with the Bilt Team mailbox");
+  r = await b.get(`/accounts/${main.id}`);
+  assert.match(r.body, /name="reply_to" value=""/);
+  assert.match(r.body, /replies go to the sending address \(no-reply@yourbenson\.com\)/);
+
+  r = await save("front desk");
+  assert.equal(r.status, 400);
+  assert.match(r.body, /reply address doesn&#39;t look right/);
+  r = await save("a@yourbenson.com, b@yourbenson.com");
+  assert.equal(r.status, 400, "one address only");
+  assert.equal((await repo.getAccount(app.db, main.id)).replyTo, null, "nothing saved");
+
+  r = await save(" service@yourbenson.com ");
+  assert.equal(r.status, 303);
+  assert.equal((await repo.getAccount(app.db, main.id)).replyTo, "service@yourbenson.com");
+  r = await b.get("/accounts");
+  assert.match(r.body, /replies to service@yourbenson\.com/);
+  assert.match(r.body, /replies to biltteam@yourbenson\.com/);
+  assert.match((await auth.recentLog(app.db, 1))[0].details, /replies to service@yourbenson\.com, default account$/);
+
+  r = await save("");
+  assert.equal((await repo.getAccount(app.db, main.id)).replyTo, null, "emptied: back to the default");
+  assert.match((await auth.recentLog(app.db, 1))[0].details, /replies to default, default account$/);
+
+  const withDefault = await start(t, { settings: { defaults: { ...SETTINGS.defaults, replyTo: "help@yourbenson.com" } } });
+  const b2 = await signedIn(withDefault.base);
+  r = await b2.get(`/accounts/${(await repo.getAccountByName(withDefault.db, "Main")).id}`);
+  assert.match(r.body, /Leave it empty to use the app default, help@yourbenson\.com\./);
+});
+
 test("customer codes: link (moving from another account), list unmapped codes, remove", async t => {
   const app = await start(t);
   await repo.upsertShipment(app.db, { pace_shipment_id: 1, job: "J1", customer_code: "BILT01" });

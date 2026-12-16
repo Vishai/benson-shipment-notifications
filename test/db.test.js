@@ -40,7 +40,10 @@ test("migrations run once and are recorded", async t => {
     "admin_log", "job_runs", "schema_migrations"]) {
     assert.ok(tables.includes(name), `table ${name} exists`);
   }
-  assert.deepEqual(await db.column("SELECT name FROM schema_migrations ORDER BY name"), ["001_schema.sql", "002_operations.sql"]);
+  assert.deepEqual(await db.column("SELECT name FROM schema_migrations ORDER BY name"),
+    ["001_schema.sql", "002_operations.sql", "003_account_reply_to.sql"]);
+  assert.equal((await repo.getAccountByName(db, "Bilt")).replyTo, "biltteam@yourbenson.com", "Bilt replies go to the Bilt Team");
+  assert.equal((await repo.getAccountByName(db, "Main")).replyTo, null, "Main: the app default");
 });
 
 test("a failing migration changes nothing and isn't recorded, so the next run tries it again", async t => {
@@ -254,7 +257,7 @@ test("accounts: Main is the default, Bilt exists, customer codes choose the acco
   const db = await testDb(t);
   const main = await repo.accountForCustomerCode(db, "UNKNOWN");
   assert.deepEqual(main, { id: main.id, name: "Main", isDefault: true, emailEnabled: true, smsEnabled: false,
-    emailEvents: null, smsEvents: null, notes: main.notes });
+    emailEvents: null, smsEvents: null, replyTo: null, notes: main.notes });
   assert.equal((await repo.accountForCustomerCode(db, null)).name, "Main", "no customer code: default account");
 
   const bilt = await repo.getAccountByName(db, "bilt");

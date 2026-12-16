@@ -17,13 +17,14 @@ RestartSec=30
 # On stop, the job that is running is finished first (a FedEx check of many packages can take minutes).
 TimeoutStopSec=300
 
-# Hardening: the app can write only to its data folder (inbox, processed/, failed/).
-# If IMPORT_DIR is outside /opt/shipments/data (e.g. an SFTP folder), add it here.
+# Hardening: the app can write only to its data folder and to the Pace upload folder
+# (IMPORT_DIR=/srv/pace/inbox, where it moves files to processed/ and failed/; "-" = skip if it
+# doesn't exist). If IMPORT_DIR is somewhere else, put that path here.
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/opt/shipments/data
+ReadWritePaths=/opt/shipments/data -/srv/pace/inbox
 
 [Install]
 WantedBy=multi-user.target

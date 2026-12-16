@@ -55,7 +55,8 @@ class FormError extends Error {}
  * @param {object} options
  * @param {import('../db/index.js').Db} options.db
  * @param {object} options.settings { sessionHours, cookieSecure, emailMode, redirectTo,
- *   defaults: { email: string[], sms: string[] }, trackMinIntervalMinutes,
+ *   defaults: { email: string[], sms: string[], replyTo?: string|null, from?: string|null },
+ *   trackMinIntervalMinutes,
  *   monitor?: settings for the stop alert's checks (src/monitor/checks.js) plus diskPaths }
  * @param {() => number} [options.now] clock (tests)
  */
@@ -177,10 +178,14 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
       name: text(form, "name", 100), notes: text(form, "notes", 500),
       emailEnabled: form.has("email_enabled"), smsEnabled: form.has("sms_enabled"),
       emailEvents: eventChoice(form, "email"), smsEvents: eventChoice(form, "sms"),
+      replyTo: text(form, "reply_to", 200),
     };
     if (form.has("is_default")) fields.isDefault = true;
     try {
       if (!fields.name) throw new FormError("The account needs a name.");
+      if (fields.replyTo && !isEmailAddress(fields.replyTo)) {
+        throw new FormError("That reply address doesn't look right (one address, like name@example.com).");
+      }
       await repo.updateAccount(db, account.id, fields);
     } catch (err) {
       return html(res, 400, await accountPage(page, account, { error: formMessage(err, { unique: `An account named "${fields.name}" already exists.` }) }));
@@ -465,7 +470,8 @@ function formMessage(err, { unique } = {}) {
 function describeRules(a, defaults) {
   const list = (l, d) => (l == null ? `default (${d.join(", ") || "none"})` : (l.join(", ") || "none"));
   return `email ${a.emailEnabled ? "on" : "off"} [${list(a.emailEvents, defaults.email)}], `
-    + `texts ${a.smsEnabled ? "on" : "off"} [${list(a.smsEvents, defaults.sms)}]${a.isDefault ? ", default account" : ""}`;
+    + `texts ${a.smsEnabled ? "on" : "off"} [${list(a.smsEvents, defaults.sms)}], `
+    + `replies to ${a.replyTo ?? "default"}${a.isDefault ? ", default account" : ""}`;
 }
 
 function contactSummary(f) {

@@ -391,7 +391,7 @@ export function notificationsForShipment(db, shipmentId) {
 
 const ACCOUNT_COLUMNS = {
   name: "name", isDefault: "is_default", emailEnabled: "email_enabled", smsEnabled: "sms_enabled",
-  emailEvents: "email_events", smsEvents: "sms_events", notes: "notes",
+  emailEvents: "email_events", smsEvents: "sms_events", replyTo: "reply_to", notes: "notes",
 };
 const CONTACT_COLUMNS = {
   name: "name", email: "email", mobilePhone: "mobile_phone", emailEnabled: "email_enabled",
@@ -437,7 +437,8 @@ function accountFromRow(r) {
   return {
     id: r.id, name: r.name, isDefault: r.is_default,
     emailEnabled: r.email_enabled, smsEnabled: r.sms_enabled,
-    emailEvents: eventsOrNull(r.email_events), smsEvents: eventsOrNull(r.sms_events), notes: r.notes,
+    emailEvents: eventsOrNull(r.email_events), smsEvents: eventsOrNull(r.sms_events),
+    replyTo: r.reply_to, notes: r.notes,
   };
 }
 
@@ -452,7 +453,8 @@ function contactFromRow(r) {
 
 /**
  * Create an account. Fields: name, isDefault, emailEnabled (default true), smsEnabled
- * (default false), emailEvents, smsEvents, notes. Making it the default unsets the old default.
+ * (default false), emailEvents, smsEvents, replyTo (where customers' replies go; null = the
+ * app default, EMAIL_REPLY_TO), notes. Making it the default unsets the old default.
  * @returns {Promise<number>} the account's id
  */
 export function createAccount(db, fields) {

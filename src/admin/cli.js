@@ -15,7 +15,10 @@ const app = createAdminApp({
     cookieSecure: config.admin.cookieSecure,
     emailMode: config.email.mode,
     redirectTo: config.email.redirectTo,
-    defaults: { email: config.notifications.emailEvents, sms: config.notifications.smsEvents },
+    defaults: {
+      email: config.notifications.emailEvents, sms: config.notifications.smsEvents,
+      replyTo: config.email.replyTo, from: config.email.from, // shown when an account has no reply address
+    },
     trackMinIntervalMinutes: config.tracking.minIntervalMinutes,
     monitor: {
       workerEveryMinutes: config.worker.everyMinutes,

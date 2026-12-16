@@ -21,7 +21,8 @@ const MAX_FAILURES_IN_A_ROW = 3; // SendGrid down or rate-limiting: stop the run
  *   change nothing, report what would happen. sandbox: send through SendGrid's sandbox (checks the
  *   key and settings, delivers nothing) and change nothing.
  * @param {{ email: string, name?: string }} [options.from]
- * @param {string|null} [options.replyTo]
+ * @param {string|null} [options.replyTo] where replies go when the shipment's account has no reply
+ *   address of its own (EMAIL_REPLY_TO); null = to the from address
  * @param {string|null} [options.redirectTo] testing: send every email here instead (subject says
  *   who it was for); recorded as sent, to this address
  * @param {string[]} [options.emailEvents] app default events, for accounts that don't list their own
@@ -57,7 +58,7 @@ export async function runEmailSender(db, mailer, options = {}) {
 
     let plan;
     try {
-      plan = await prepareEmail(db, n, { now, maxQueuedHours, emailEvents, logoUrl, accountTeamEmail, redirectTo });
+      plan = await prepareEmail(db, n, { now, maxQueuedHours, emailEvents, logoUrl, accountTeamEmail, redirectTo, replyTo });
     } catch (err) { // a bug or bad data: keep it for a later run (up to maxAttempts)
       const message = `could not build the email: ${err.message}`;
       const r = recording ? await repo.recordSendRetry(db, n.id, message, maxAttempts) : { status: "pending" };
@@ -72,7 +73,7 @@ export async function runEmailSender(db, mailer, options = {}) {
       summary.results.push({ ...base, status: "skipped", reason: plan.skip });
       continue;
     }
-    const result = { ...base, to: plan.to, subject: plan.email.subject };
+    const result = { ...base, to: plan.to, replyTo: plan.replyTo, subject: plan.email.subject };
     if (!sending) {
       summary.results.push({ ...result, status: "would send" });
       continue;
@@ -80,7 +81,7 @@ export async function runEmailSender(db, mailer, options = {}) {
 
     try {
       const { messageId } = await mailer.send({
-        to: plan.to, from, replyTo,
+        to: plan.to, from, replyTo: plan.replyTo,
         subject: plan.email.subject, text: plan.email.text, html: plan.email.html,
         categories: ["shipment-notification", n.event],
         customArgs: { notification_id: n.id },
@@ -116,10 +117,12 @@ export async function runEmailSender(db, mailer, options = {}) {
 }
 
 /**
- * Decide whether a queued email should still go out, to whom, and build it.
- * @returns {Promise<{ skip: string }|{ to: string[], email: object, intendedFor?: string[] }>}
+ * Decide whether a queued email should still go out, to whom, where replies go, and build it.
+ * Replies go to the account's reply address, else to `replyTo` (the app default), else to the
+ * from address (replyTo null). Test redirects keep the reply address, so they look like the real email.
+ * @returns {Promise<{ skip: string }|{ to: string[], replyTo: string|null, email: object, intendedFor?: string[] }>}
  */
-export async function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emailEvents = null, logoUrl, accountTeamEmail, redirectTo } = {}) {
+export async function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emailEvents = null, logoUrl, accountTeamEmail, redirectTo, replyTo = null } = {}) {
   if (!TEMPLATE_EVENTS.includes(n.event)) return { skip: `no email template for "${n.event}"` };
 
   const shipment = await repo.getShipment(db, n.shipment_id);
@@ -163,11 +166,12 @@ export async function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0
   if (!valid.length) return { skip: invalid.length ? `invalid email address: ${invalid.join(", ")}` : "no email address" };
 
   const email = renderEmail(n.event, await emailData(db, shipment, packages, isContact), { logoUrl, accountTeamEmail });
+  const replies = account.replyTo ?? replyTo ?? null;
   if (redirectTo) {
     email.subject = `[TEST for ${valid.join(", ")}] ${email.subject}`;
-    return { to: [redirectTo], email, intendedFor: valid };
+    return { to: [redirectTo], replyTo: replies, email, intendedFor: valid };
   }
-  return { to: valid, email };
+  return { to: valid, replyTo: replies, email };
 }
 
 /**
@@ -209,9 +213,10 @@ export async function emailData(db, shipment, packages, isContact) {
   };
 }
 
-/** One sender result as a log line. */
+/** One sender result as a log line. A dry run also says where replies would go. */
 export function describeSendResult(r) {
   const who = r.to ? ` to ${r.to.join(", ")}` : "";
+  const replies = r.status === "would send" ? `, replies to ${r.replyTo ?? "the from address"}` : "";
   const why = r.reason ? ` (${r.reason})` : "";
-  return `#${r.id} ${r.event} for ${r.audience}${who}: ${r.status}${why}`;
+  return `#${r.id} ${r.event} for ${r.audience}${who}${replies}: ${r.status}${why}`;
 }

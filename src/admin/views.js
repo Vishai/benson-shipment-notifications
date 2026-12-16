@@ -137,7 +137,7 @@ ${unmapped.map(u => `<tr><td>${h(u.customer_code)}</td><td>${h(u.shipments)}</td
 export function accountsPage({ user, csrf, notice, error, accounts, codeCounts, contactCounts, defaults, form = {} }) {
   const rows = accounts.map(a => `<tr>
   <td><a href="/accounts/${a.id}">${h(a.name)}</a>${a.isDefault ? ' <span class="tag">default</span>' : ""}</td>
-  <td>${a.emailEnabled ? "on" : "off"}<div class="sub">${h(eventList(a.emailEvents ?? defaults.email))}${a.emailEvents ? "" : " (app default)"}</div></td>
+  <td>${a.emailEnabled ? "on" : "off"}<div class="sub">${h(eventList(a.emailEvents ?? defaults.email))}${a.emailEvents ? "" : " (app default)"}</div>${a.replyTo ? `<div class="sub">replies to ${h(a.replyTo)}</div>` : ""}</td>
   <td>${a.smsEnabled ? "on" : "off"}<div class="sub">${h(eventList(a.smsEvents ?? defaults.sms))}${a.smsEvents ? "" : " (app default)"}</div></td>
   <td>${h(codeCounts[a.id] ?? 0)}</td>
   <td>${h(contactCounts[a.id] ?? 0)}</td>
@@ -157,6 +157,12 @@ export function accountsPage({ user, csrf, notice, error, accounts, codeCounts, 
 <p class="hint">New accounts start with email to the recipient on (app default events) and texts off. Change that on the account's page.</p>
 </section>`,
   });
+}
+
+/** What happens to replies when an account has no reply address of its own. */
+function replyFallback(defaults) {
+  if (defaults.replyTo) return `Leave it empty to use the app default, ${h(defaults.replyTo)}.`;
+  return `Leave it empty and replies go to the sending address${defaults.from ? ` (${h(defaults.from)})` : ""}.`;
 }
 
 /** Radio buttons (default / custom) plus a checkbox per event. */
@@ -190,6 +196,8 @@ export function accountPage({ user, csrf, notice, error, account, codes, contact
   <h3>Email to the shipment recipient</h3>
   <label class="inline"><input type="checkbox" name="email_enabled" value="1"${checked(a.emailEnabled)}> Send emails to the recipient</label>
   ${eventPicker("email", a.emailEvents, { defaultLabel: `App default (${eventList(defaults.email)})` })}
+  <label>Reply address <input type="email" name="reply_to" value="${h(a.replyTo ?? "")}" maxlength="200" placeholder="${h(defaults.replyTo ?? "")}"></label>
+  <p class="hint">Where replies to this account's emails go, from recipients and static contacts. ${replyFallback(defaults)}</p>
   <h3>Texts to the shipment recipient</h3>
   <label class="inline"><input type="checkbox" name="sms_enabled" value="1"${checked(a.smsEnabled)}> Send texts to the recipient's mobile number</label>
   <p class="hint">Texts aren't sent yet: SMS starts once the carrier approves Benson's SMS campaign. Recipients must have agreed to receive texts.</p>

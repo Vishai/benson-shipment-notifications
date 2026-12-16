@@ -6,7 +6,7 @@ import { planNotifications } from "../src/notifications/planner.js";
 import { formatDate, formatDateTime, parseEmailAddresses, fedexTrackingUrl, escapeHtml } from "../src/email/format.js";
 import { renderEmail, trackerSteps, TEMPLATE_EVENTS } from "../src/email/templates.js";
 import { createSendGridClient, EmailSendError, mailBody } from "../src/email/sendgrid.js";
-import { runEmailSender, LEASE_MINUTES } from "../src/email/sender.js";
+import { describeSendResult, runEmailSender, LEASE_MINUTES } from "../src/email/sender.js";
 import { secondConnection, testDb } from "./helpers/db.js";
 
 // ---------- formatting ----------
@@ -433,6 +433,40 @@ test("test redirect: everything goes to the test address, the subject says who i
   assert.deepEqual(mailer.sent[0].to, ["brandon@example.com"]);
   assert.equal(mailer.sent[0].subject, "[TEST for office@example.com] Your Benson order #J100 is on its way");
   assert.equal((await s.emails())[0].sent_to, "brandon@example.com");
+});
+
+test("replies go to the account's reply address, else EMAIL_REPLY_TO, else the from address", async t => {
+  const replyTo = async (options, { account, change } = {}) => {
+    const s = await setup(t, { customer_code: account === "Bilt" ? "BILT01" : "MAIN01" });
+    const bilt = await repo.getAccountByName(s.db, "Bilt");
+    if (account === "Bilt") {
+      await repo.mapCustomerCode(s.db, "BILT01", bilt.id);
+      await repo.addStaticContact(s.db, bilt.id, { name: "Pat Lee", email: "pat@example.com" });
+    }
+    await s.step("IT");
+    await change?.(s);
+    const mailer = fakeMailer();
+    await runEmailSender(s.db, mailer, { ...SEND_OPTIONS, ...options });
+    assert.ok(mailer.sent.length >= 1);
+    return mailer.sent.map(m => m.replyTo ?? null);
+  };
+  const appDefault = { replyTo: "help@yourbenson.com" };
+  assert.deepEqual(await replyTo({}), [null], "Main, no app default: no Reply-To, replies go to the from address");
+  assert.deepEqual(await replyTo(appDefault), ["help@yourbenson.com"], "Main: the app default");
+  assert.deepEqual(await replyTo(appDefault, { account: "Bilt" }), ["biltteam@yourbenson.com", "biltteam@yourbenson.com"],
+    "Bilt: its own address, for the recipient and the static contact");
+  assert.deepEqual(await replyTo({}, {
+    change: async s => repo.updateAccount(s.db, (await repo.getAccountByName(s.db, "Main")).id, { replyTo: "service@yourbenson.com" }),
+  }), ["service@yourbenson.com"], "set after the email was queued: the current address is used");
+  assert.deepEqual(await replyTo({ redirectTo: "brandon@example.com" }, { account: "Bilt" }),
+    ["biltteam@yourbenson.com", "biltteam@yourbenson.com"], "a test redirect keeps the reply address");
+
+  const s = await setup(t);
+  await s.step("IT");
+  const dry = await runEmailSender(s.db, null, { ...appDefault, mode: "dry-run", emailEvents: DEFAULT_EVENTS });
+  assert.match(describeSendResult(dry.results[0]), /to office@example\.com, replies to help@yourbenson\.com: would send$/);
+  const none = await runEmailSender(s.db, null, { mode: "dry-run", emailEvents: DEFAULT_EVENTS });
+  assert.match(describeSendResult(none.results[0]), /, replies to the from address: would send$/);
 });
 
 test("two senders at once: a fresh claim is respected, an abandoned one is taken over", async t => {

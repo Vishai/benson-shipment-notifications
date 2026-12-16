@@ -50,14 +50,81 @@ The app's dependencies (`node_modules`) are built off the server with the same N
 (`npm ci --omit=dev`) and copied with the code. The unit files expect Node at `/usr/bin/node`
 (check with `command -v node`).
 
-Server `.env`, besides the FedEx and SendGrid settings: `DATABASE_URL`
-(`postgres://shipments:<password>@127.0.0.1:5432/shipments`), `IMPORT_DIR` (where Pace drops its
-files), `ALERT_EMAIL_TO`, `ALERT_INFRA_EMAIL_TO`, `BACKUP_DIR=/var/backups/shipments`. If
-`IMPORT_DIR` or `BACKUP_DIR` is somewhere else, add that folder to `ReadWritePaths` in the unit
-files. Settings are read at start: after changing `.env`, run
+Server `.env` (start from `.env.example`; anything not listed keeps its default):
+
+| Setting | On the server |
+|---|---|
+| `DATABASE_URL` | `postgres://shipments:<password>@127.0.0.1:5432/shipments` |
+| `IMPORT_DIR` | `/srv/pace/inbox` (see "Pace upload login" below) |
+| `FEDEX_BASE_URL`, `FEDEX_API_KEY`, `FEDEX_SECRET_KEY` | `https://apis.fedex.com` and the production key |
+| `SENDGRID_API_KEY` | a key with the Mail Send permission only |
+| `EMAIL_FROM` | `no-reply@yourbenson.com` |
+| `EMAIL_REPLY_TO` | empty: each account's reply address applies (admin console) |
+| `EMAIL_MODE`, `EMAIL_REDIRECT_TO` | testing with real shipments: `live` and the tester's address (every email goes there); go-live: `live` and empty. `off` sends nothing |
+| `TRACK_MIN_INTERVAL_MINUTES` | `15` |
+| `ALERT_EMAIL_TO`, `ALERT_INFRA_EMAIL_TO` | who gets every alert; who also gets the server ones (database, disk, backups) |
+| `ALERT_NO_IMPORT_HOURS` | longer than the longest normal gap between Pace exports (e.g. `72` if none come at weekends) |
+| `BACKUP_DIR` | `/var/backups/shipments` |
+| `EMAIL_LOGO_URL` | the logo's public https address, once it has one |
+
+If `BACKUP_DIR` moves (e.g. to a share), add it to `ReadWritePaths` in `shipments-backup.service`.
+Settings are read at start: after changing `.env`, run
 `sudo systemctl restart shipments-worker shipments-admin`.
 
-Day to day:
+After the first start:
+- Create the admin users: `cd /opt/shipments && sudo -u shipments node --env-file=.env src/admin/users.js add <username>`
+  (prints a random password once).
+- The admin console listens on 127.0.0.1:8080 only. Until HTTPS is in front of it, open it through
+  an SSH tunnel: `ssh -L 8080:127.0.0.1:8080 <user>@<server>`, then http://localhost:8080.
+- In the admin console, link Bilt's Pace customer codes to the Bilt account (the dashboard lists
+  codes not linked to any account). Unlinked codes follow the default account (Main).
+
+### Pace upload login (SFTP)
+
+Pace uploads its exports over SFTP with a login of its own that sees nothing but its folder.
+The files land in `/srv/pace/inbox` (`IMPORT_DIR`); the worker imports them and moves them to
+`processed/` or `failed/` there. Keep your own SSH session open until the checks pass.
+
+```
+# The login (no shell) and its folder. /srv/pace must stay owned by root (required for the
+# lock-in); the inbox is writable by Pace and by the app (group shipments).
+sudo useradd --system --home-dir /srv/pace --no-create-home --shell /usr/sbin/nologin pace
+sudo passwd pace       # a long random password, e.g. from: openssl rand -base64 18
+sudo install -d -o root -g root -m 755 /srv/pace
+sudo install -d -o pace -g shipments -m 2770 /srv/pace/inbox
+
+# SFTP only, locked in /srv/pace, starting in /inbox; uploaded files readable by the app (0640)
+sudo tee /etc/ssh/sshd_config.d/60-pace-sftp.conf > /dev/null <<'EOF'
+Match User pace
+    ChrootDirectory /srv/pace
+    ForceCommand internal-sftp -d /inbox -m 0640
+    PasswordAuthentication yes
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+EOF
+
+# Check, then reload: the first command must print nothing, the second the two Pace lines,
+# the third "chrootdirectory none" and "forcecommand none" (your own login is unchanged)
+sudo sshd -t
+sudo sshd -T -C user=pace,host=localhost,addr=127.0.0.1 | grep -E '^(chrootdirectory|forcecommand)'
+sudo sshd -T -C user=$USER,host=localhost,addr=127.0.0.1 | grep -E '^(chrootdirectory|forcecommand)'
+sudo systemctl reload-or-restart ssh
+```
+
+If your own login shows Pace's lines, or `sshd -t` complains about a directive in a Match block,
+delete the file and put the same `Match` block at the end of `/etc/ssh/sshd_config` instead.
+
+Test it on the server: `printf '<import></import>' > /tmp/pace-test.xml`, then
+`sftp pace@localhost`, `put /tmp/pace-test.xml`, `ls -l` (shows `-rw-r-----`), `bye`. With the
+worker running, the file is in `/srv/pace/inbox/processed/` within a few minutes.
+`ssh pace@localhost` must not give a shell. If the login is refused, check `/etc/ssh/sshd_config`
+for `AllowUsers` or `AllowGroups` and add `pace`. Pace needs the server's address, port 22, user
+`pace` and folder `/inbox` (the password separately). If Pace connects from outside the office
+network, port 22 must be open to Pace's address only.
+
+### Day to day
 
 | What | Command |
 |---|---|
@@ -121,7 +188,7 @@ data/                inbox, local PostgreSQL, backups, alert state, email previe
   Skipped notifications (no address, status too old) are kept with the reason. A sender claims a
   row while sending it (`claimed_at`), and records where it actually went (`sent_to`).
 - **accounts**: notification rules: whether the shipment recipient gets email and/or SMS, and for
-  which events. One account is the default (Main).
+  which events, and where replies to its emails go (`reply_to`). One account is the default (Main).
 - **account_customer_codes**: which Pace customer codes belong to which account. Unmapped codes
   use the default account.
 - **static_contacts**: people who get notifications for every shipment of their account.
@@ -147,3 +214,6 @@ longer than `EMAIL_MAX_QUEUED_HOURS`. The current address from Pace is used (sev
 one field all receive it). If SendGrid is busy or down, the email is retried on the next run (up to
 `EMAIL_MAX_ATTEMPTS`); a bad API key stops the run without using up any attempts. For testing with
 real shipments, `EMAIL_REDIRECT_TO` sends everything to one address instead.
+Replies go to the account's reply address (admin console, account page; Bilt starts with
+biltteam@yourbenson.com), else to `EMAIL_REPLY_TO`, else to the from address. A dry run
+(`npm run send -- --dry-run`) shows where each email's replies would go.
