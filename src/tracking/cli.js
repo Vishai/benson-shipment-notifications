@@ -1,11 +1,11 @@
 // Check FedEx for every package that is due, and queue the notifications the changes call for.
 //   npm run track                 one run
 //   npm run track -- --every 60   keep running, one run every 60 minutes
+// On the server the worker (npm run worker) does this every few minutes.
 import { config, requireSetting } from "../config.js";
 import { openDb } from "../db/index.js";
 import { createFedexClient } from "./fedexClient.js";
-import { runTrackingCheck } from "./checker.js";
-import { describePlanned, planCompletedDelivery, planNotifications } from "../notifications/planner.js";
+import { trackJob } from "../jobs.js";
 
 const everyIdx = process.argv.indexOf("--every");
 const everyMinutes = everyIdx > -1 ? Number(process.argv[everyIdx + 1]) : 0;
@@ -23,33 +23,10 @@ const db = await openDb(config.databaseUrl);
 
 async function once() {
   const started = new Date();
-  const planned = [];
-  const s = await runTrackingCheck(db, client, {
-    limit: config.tracking.maxPerRun,
-    minIntervalMinutes: config.tracking.minIntervalMinutes,
-    maxAgeDays: config.tracking.maxAgeDays,
-    // Planned in the same transaction (tx) as the status change it comes from.
-    onChange: async (tx, change) => { planned.push(...await planNotifications(tx, [change], config.notifications)); },
-    // A shipment whose last undelivered number was stopped may be delivered now.
-    onPackagesStopped: async (tx, shipmentId) => {
-      planned.push(...await planCompletedDelivery(tx, shipmentId, config.notifications));
-    },
-  });
-  console.log(`[${started.toISOString()}] checked ${s.checked}: ${s.changes.length} changed, `
-    + `${s.unchanged} unchanged, ${s.errors.length} errors`
-    + (s.skipped ? `, ${s.skipped} no longer tracked` : "")
-    + (s.stopped ? `, ${s.stopped} stopped (not delivered after ${config.tracking.maxAgeDays} days)` : ""));
-  for (const c of s.changes) {
-    console.log(`  ${c.trackingNumber}: ${c.from ?? "new"} -> ${c.to} ${c.status.description ?? ""}`
-      + (c.status.location ? ` (${c.status.location})` : ""));
-  }
-  for (const e of s.errors) console.log(`  ${e.trackingNumber}: ${e.error}`);
-  if (s.aborted) console.log(`  run stopped early: ${s.aborted}`);
-
-  const queued = planned.filter(p => p.status === "pending").length;
-  if (planned.length) console.log(`  notifications: ${queued} queued, ${planned.length - queued} skipped`);
-  for (const p of planned) console.log(`    ${describePlanned(p)}`);
-  return s;
+  const r = await trackJob(db, client, config);
+  console.log(`[${started.toISOString()}] ${r.summary}`);
+  for (const line of r.lines) console.log(line);
+  return r;
 }
 
 if (everyMinutes) {
@@ -61,8 +38,8 @@ if (everyMinutes) {
   loop();
 } else {
   try {
-    const s = await once();
-    process.exitCode = s.aborted ? 1 : 0;
+    const r = await once();
+    process.exitCode = r.ok ? 0 : 1;
   } finally {
     await db.close();
   }

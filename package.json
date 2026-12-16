@@ -15,6 +15,9 @@
     "email:preview": "node --env-file-if-exists=.env src/email/preview.js",
     "admin": "node --env-file-if-exists=.env src/admin/cli.js",
     "admin:user": "node --env-file-if-exists=.env src/admin/users.js",
+    "worker": "node --env-file-if-exists=.env src/worker/cli.js",
+    "monitor": "node --env-file-if-exists=.env src/monitor/cli.js",
+    "backup": "node --env-file-if-exists=.env src/backup/cli.js",
     "fedex:test": "node --env-file=.env scripts/fedex-track-test.mjs",
     "db:local": "node scripts/local-postgres.mjs",
     "test": "node test/run.mjs"

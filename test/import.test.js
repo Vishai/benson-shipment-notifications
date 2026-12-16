@@ -276,6 +276,18 @@ test("importFolder moves good files to processed/ and bad files to failed/", asy
   assert.deepEqual(readdirSync(join(dir, "processed")), ["good.xml"]);
   assert.deepEqual(readdirSync(join(dir, "failed")), ["bad.xml"]);
   assert.ok(readdirSync(dir).includes("notes.txt"));
+
+  // The failure is recorded for the dashboard and the stop alert, without marking its content
+  // as imported: a corrected copy can still come in, and even the same content can be retried.
+  const rows = await db.all("SELECT file_name, sha256, error FROM import_files ORDER BY id");
+  assert.equal(rows.length, 2);
+  const failed = rows.find(r => r.file_name === "bad.xml");
+  assert.equal(failed.sha256, null);
+  assert.match(failed.error, /Not a Pace export/);
+  writeFileSync(join(dir, "bad.xml"), "<not-pace/>");
+  // (now a second ahead: a file written a moment ago can carry a time a few ms past Date.now())
+  const again = await importFolder(db, dir, { settleSeconds: 0, now: Date.now() + 1000 });
+  assert.match(again[0].error, /Not a Pace export/, "tried again, not skipped as already imported");
 });
 
 test("importFolder leaves a file that may still be being written for the next run", async t => {

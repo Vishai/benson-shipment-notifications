@@ -381,6 +381,23 @@ test("dashboard counts come from the database", async t => {
   assert.match(body, /1 email\(s\) failed/, "the failed email is warned about");
 });
 
+test("dashboard shows the stop alert's checks: worker not running, backups", async t => {
+  const monitor = { workerEveryMinutes: 5, trackMinIntervalMinutes: 60, emailMode: "off", noImportHours: 24, backupHours: 26 };
+  const app = await start(t, { settings: { monitor } });
+  const b = await signedIn(app.base);
+  let { body } = await b.get("/");
+  assert.match(body, /The worker has never run\./);
+  assert.match(body, /No database backup has worked yet\./);
+
+  // Once the worker and a backup have run, both warnings go.
+  for (const job of ["import", "track", "backup"]) {
+    const id = await repo.startJobRun(app.db, job);
+    await repo.finishJobRun(app.db, id, { ok: true, summary: "x" });
+  }
+  ({ body } = await b.get("/"));
+  assert.doesNotMatch(body, /The worker has never run|No database backup/);
+});
+
 test("dashboard warnings: stopped checks, no imports, failed emails, test redirect", () => {
   const at = Date.parse("2026-12-15T18:00:00Z");
   const d = {

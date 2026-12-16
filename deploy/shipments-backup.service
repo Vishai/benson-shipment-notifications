@@ -1,0 +1,20 @@
+# Shipment notifications: nightly database backup with a restore test (started by shipments-backup.timer).
+# Logs: journalctl -u shipments-backup
+[Unit]
+Description=Shipment notifications database backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=shipments
+Group=shipments
+WorkingDirectory=/opt/shipments
+ExecStart=/usr/bin/node --env-file=/opt/shipments/.env src/backup/cli.js
+TimeoutStartSec=2h
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# BACKUP_DIR: if the backups go somewhere else (e.g. a share agreed with Win), put that path here.
+ReadWritePaths=/var/backups/shipments

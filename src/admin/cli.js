@@ -17,6 +17,14 @@ const app = createAdminApp({
     redirectTo: config.email.redirectTo,
     defaults: { email: config.notifications.emailEvents, sms: config.notifications.smsEvents },
     trackMinIntervalMinutes: config.tracking.minIntervalMinutes,
+    monitor: {
+      workerEveryMinutes: config.worker.everyMinutes,
+      trackMinIntervalMinutes: config.tracking.minIntervalMinutes,
+      emailMode: config.email.mode,
+      noImportHours: config.alerts.noImportHours,
+      backupHours: config.alerts.backupHours,
+      diskPaths: [config.importDir, config.backup.dir],
+    },
   },
 });
 

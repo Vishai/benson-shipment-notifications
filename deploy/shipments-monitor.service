@@ -1,0 +1,21 @@
+# Shipment notifications: the stop alert, one check (started every 15 minutes by shipments-monitor.timer).
+# Emails ALERT_EMAIL_TO / ALERT_INFRA_EMAIL_TO when something stops working. Logs: journalctl -u shipments-monitor
+[Unit]
+Description=Shipment notifications health check and alert
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=shipments
+Group=shipments
+WorkingDirectory=/opt/shipments
+ExecStart=/usr/bin/node --env-file=/opt/shipments/.env src/monitor/cli.js
+TimeoutStartSec=5min
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# The alert state file (ALERT_STATE_FILE) lives in the data folder.
+ReadWritePaths=/opt/shipments/data

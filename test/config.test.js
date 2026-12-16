@@ -7,7 +7,7 @@ const CONFIG_URL = new URL("../src/config.js", import.meta.url).href;
 /** Load src/config.js in a fresh process with these settings; returns its config or the error. */
 function loadConfig(env) {
   const clean = Object.fromEntries(Object.entries(process.env)
-    .filter(([k]) => !/^(TRACK_|NOTIFY_|FEDEX_|DATABASE_|IMPORT_|EMAIL_|SENDGRID_|ADMIN_)/.test(k)));
+    .filter(([k]) => !/^(TRACK_|NOTIFY_|FEDEX_|DATABASE_|IMPORT_|EMAIL_|SENDGRID_|ADMIN_|WORKER_|ALERT_|BACKUP_)/.test(k)));
   const code = `import(${JSON.stringify(CONFIG_URL)})
     .then(m => console.log(JSON.stringify(m.config)), e => { console.error(e.message); process.exit(3); })`;
   const r = spawnSync(process.execPath, ["-e", code], { env: { ...clean, ...env }, encoding: "utf8" });
@@ -87,4 +87,32 @@ test("the database address must be a PostgreSQL URL, and is never echoed back", 
     assert.match(error ?? "", /DATABASE_URL must be a PostgreSQL address/, bad);
     assert.ok(!error.includes("s3cret"), "password not shown");
   }
+});
+
+test("worker, alert and backup settings: defaults, address lists, and bad values refused", () => {
+  const { config } = loadConfig({});
+  assert.equal(config.worker.everyMinutes, 5);
+  assert.deepEqual(config.alerts.to, []);
+  assert.deepEqual(config.alerts.infraTo, []);
+  assert.equal(config.alerts.repeatHours, 24);
+  assert.equal(config.alerts.noImportHours, 24);
+  assert.equal(config.alerts.backupHours, 26);
+  assert.equal(config.alerts.stateFile, "data/alert-state.json");
+  assert.equal(config.backup.dir, "data/backups");
+  assert.equal(config.backup.keepDays, 14);
+  assert.equal(config.backup.pgBin, null);
+
+  const set = loadConfig({
+    ALERT_EMAIL_TO: "brandon@example.com, win@example.com", ALERT_INFRA_EMAIL_TO: "win@example.com",
+    ALERT_NO_IMPORT_HOURS: "0", BACKUP_DIR: "/var/backups/shipments", WORKER_EVERY_MINUTES: "15",
+  }).config;
+  assert.deepEqual(set.alerts.to, ["brandon@example.com", "win@example.com"]);
+  assert.deepEqual(set.alerts.infraTo, ["win@example.com"]);
+  assert.equal(set.alerts.noImportHours, 0, "0 = don't check");
+  assert.equal(set.backup.dir, "/var/backups/shipments");
+  assert.equal(set.worker.everyMinutes, 15);
+
+  assert.match(loadConfig({ ALERT_EMAIL_TO: "brandon@example.com, win" }).error, /ALERT_EMAIL_TO must be email addresses separated by commas \(not an address: "win"\)/);
+  assert.match(loadConfig({ WORKER_EVERY_MINUTES: "0" }).error, /WORKER_EVERY_MINUTES must be a whole number from 1 to 60/);
+  assert.match(loadConfig({ BACKUP_KEEP_DAYS: "0" }).error, /BACKUP_KEEP_DAYS must be a whole number from 1 to 365/);
 });

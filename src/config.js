@@ -2,7 +2,7 @@
 // Values that are only needed by one part of the app are checked where they are used.
 // Invalid values stop the app at start-up with a clear message, rather than being guessed.
 import { DEFAULT_EVENTS, parseEventList } from "./notifications/events.js";
-import { isEmailAddress } from "./email/format.js";
+import { isEmailAddress, parseEmailAddresses } from "./email/format.js";
 
 export const config = {
   // PostgreSQL, e.g. postgres://shipments:password@127.0.0.1:5432/shipments. Required by every command.
@@ -47,6 +47,33 @@ export const config = {
     logoUrl: urlSetting("EMAIL_LOGO_URL", null, "https://yourbenson.com/logo.png"),
     // Shown in the footer as "Email your Benson Account Team" when set.
     accountTeamEmail: emailSetting("EMAIL_ACCOUNT_TEAM_ADDRESS"),
+  },
+  worker: {
+    // npm run worker: import, FedEx check and sending, one after another, every this many minutes.
+    // How often each package is asked about is TRACK_MIN_INTERVAL_MINUTES.
+    everyMinutes: numberSetting("WORKER_EVERY_MINUTES", 5, { min: 1, max: 60 }),
+  },
+  alerts: {
+    // npm run monitor: who gets an email when something stops working (empty = only logged).
+    // ALERT_EMAIL_TO gets every alert; ALERT_INFRA_EMAIL_TO also gets the server ones
+    // (database unreachable, disk nearly full, backups failing).
+    to: emailListSetting("ALERT_EMAIL_TO"),
+    infraTo: emailListSetting("ALERT_INFRA_EMAIL_TO"),
+    // A problem that isn't fixed is emailed again after this many hours.
+    repeatHours: numberSetting("ALERT_REPEAT_HOURS", 24, { min: 1, max: 168 }),
+    // No new Pace file for this many hours is a problem (0 = don't check).
+    noImportHours: numberSetting("ALERT_NO_IMPORT_HOURS", 24, { max: 720 }),
+    // No good database backup for this many hours is a problem (0 = don't check).
+    backupHours: numberSetting("ALERT_BACKUP_HOURS", 26, { max: 720 }),
+    // What was last emailed, so the same problem isn't sent every 15 minutes.
+    stateFile: process.env.ALERT_STATE_FILE?.trim() || "data/alert-state.json",
+  },
+  backup: {
+    // npm run backup: where the nightly copies go, and how long they are kept.
+    dir: process.env.BACKUP_DIR?.trim() || "data/backups",
+    keepDays: numberSetting("BACKUP_KEEP_DAYS", 14, { min: 1, max: 365 }),
+    // Folder holding pg_dump and pg_restore (empty = found on the PATH, as on the server).
+    pgBin: process.env.BACKUP_PG_BIN?.trim() || null,
   },
   admin: {
     // Where the admin console listens. 127.0.0.1 = this computer only (put HTTPS in front on the server).
@@ -120,6 +147,15 @@ function emailSetting(name) {
     throw new Error(`Setting ${name} must be a plain email address like name@example.com (got "${raw}").`);
   }
   return raw;
+}
+
+/** Email addresses separated by commas, semicolons or spaces; unset or empty = none. */
+function emailListSetting(name) {
+  const { valid, invalid } = parseEmailAddresses(process.env[name]);
+  if (invalid.length) {
+    throw new Error(`Setting ${name} must be email addresses separated by commas (not an address: "${invalid[0]}").`);
+  }
+  return valid;
 }
 
 function eventSetting(name) {

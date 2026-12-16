@@ -5,12 +5,13 @@
 //                                   delivers nothing, changes nothing (use with --limit 1)
 //   npm run send -- --every 5       keep running, one run every 5 minutes (EMAIL_MODE=live)
 //   --limit <n>                     at most n emails this run
+// On the server the worker (npm run worker) sends every few minutes.
 import { parseArgs } from "node:util";
 import { config, requireSetting } from "../config.js";
 import { openDb } from "../db/index.js";
 import * as repo from "../db/repo.js";
 import { createSendGridClient } from "./sendgrid.js";
-import { describeSendResult, runEmailSender } from "./sender.js";
+import { sendJob } from "../jobs.js";
 
 let args;
 try {
@@ -59,23 +60,10 @@ try {
 
 async function once() {
   const started = new Date();
-  const s = await runEmailSender(db, mailer, {
-    mode, from, limit,
-    replyTo: config.email.replyTo,
-    redirectTo: config.email.redirectTo,
-    emailEvents: config.notifications.emailEvents,
-    maxAttempts: config.email.maxAttempts,
-    maxQueuedHours: config.email.maxQueuedHours,
-    logoUrl: config.email.logoUrl,
-    accountTeamEmail: config.email.accountTeamEmail,
-  });
-  const label = { live: "", "dry-run": " (dry run: nothing sent or changed)", sandbox: " (SendGrid sandbox: nothing delivered or changed)" }[mode];
-  console.log(`[${started.toISOString()}] emails${label}: ${s.considered} considered, ${s.sent} sent, `
-    + `${s.skipped} skipped, ${s.failed} failed, ${s.retrying} to retry`
-    + (config.email.redirectTo ? ` (all redirected to ${config.email.redirectTo})` : ""));
-  for (const r of s.results) console.log(`  ${describeSendResult(r)}`);
-  if (s.aborted) console.log(`  run stopped early: ${s.aborted}`);
-  return s;
+  const r = await sendJob(db, mailer, config, { mode, from, limit });
+  console.log(`[${started.toISOString()}] ${r.summary}`);
+  for (const line of r.lines) console.log(line);
+  return r;
 }
 
 if (everyMinutes) {
@@ -87,8 +75,8 @@ if (everyMinutes) {
   loop();
 } else {
   try {
-    const s = await once();
-    process.exitCode = s.aborted ? 1 : 0;
+    const r = await once();
+    process.exitCode = r.ok ? 0 : 1;
   } finally {
     await db.close();
   }

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import * as repo from "../db/repo.js";
 import { isEmailAddress } from "../email/format.js";
 import { EVENTS } from "../notifications/events.js";
+import { DASHBOARD_PROBLEM_KEYS, findProblems } from "../monitor/checks.js";
 import * as auth from "./auth.js";
 import * as queries from "./queries.js";
 import * as views from "./views.js";
@@ -54,7 +55,8 @@ class FormError extends Error {}
  * @param {object} options
  * @param {import('../db/index.js').Db} options.db
  * @param {object} options.settings { sessionHours, cookieSecure, emailMode, redirectTo,
- *   defaults: { email: string[], sms: string[] }, trackMinIntervalMinutes }
+ *   defaults: { email: string[], sms: string[] }, trackMinIntervalMinutes,
+ *   monitor?: settings for the stop alert's checks (src/monitor/checks.js) plus diskPaths }
  * @param {() => number} [options.now] clock (tests)
  */
 export function createAdminApp({ db, settings, now = () => Date.now(), throttle = auth.createLoginThrottle() }) {
@@ -121,12 +123,17 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
   // ---------- dashboard ----------
   route("GET", /^\/$/, async ({ res, page }) => {
     const at = now();
-    const [d, unmapped, log] = await Promise.all([
+    const [d, unmapped, log, problems] = await Promise.all([
       queries.dashboard(db, { at }), queries.unmappedCustomerCodes(db, 20), auth.recentLog(db, 10),
+      // The stop alert's checks on the worker, backups and disk (the rest is in healthWarnings).
+      settings.monitor
+        ? findProblems(db, settings.monitor, { now: at, diskPaths: settings.monitor.diskPaths ?? [] })
+          .then(ps => ps.filter(p => DASHBOARD_PROBLEM_KEYS.has(p.key)))
+        : [],
     ]);
     return html(res, 200, views.dashboardPage({
       ...page, d, at, settings: { emailMode: settings.emailMode, redirectTo: settings.redirectTo },
-      warnings: healthWarnings(d, settings, at), unmapped, log,
+      warnings: [...problems.map(p => `${p.title}.`), ...healthWarnings(d, settings, at)], unmapped, log,
     }));
   });
 

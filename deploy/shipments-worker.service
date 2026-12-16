@@ -1,0 +1,29 @@
+# Shipment notifications: the worker (imports Pace files, checks FedEx, sends emails every few minutes).
+# Install: see README.md, "Running on the server". Logs: journalctl -u shipments-worker
+[Unit]
+Description=Shipment notifications worker (Pace import, FedEx checks, emails)
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=shipments
+Group=shipments
+WorkingDirectory=/opt/shipments
+# Check the path with: command -v node
+ExecStart=/usr/bin/node --env-file=/opt/shipments/.env src/worker/cli.js
+Restart=always
+RestartSec=30
+# On stop, the job that is running is finished first (a FedEx check of many packages can take minutes).
+TimeoutStopSec=300
+
+# Hardening: the app can write only to its data folder (inbox, processed/, failed/).
+# If IMPORT_DIR is outside /opt/shipments/data (e.g. an SFTP folder), add it here.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/shipments/data
+
+[Install]
+WantedBy=multi-user.target

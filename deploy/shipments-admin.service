@@ -1,0 +1,23 @@
+# Shipment notifications: the admin console (listens on ADMIN_HOST:ADMIN_PORT, 127.0.0.1:8080 by default;
+# put HTTPS in front of it). Logs: journalctl -u shipments-admin
+[Unit]
+Description=Shipment notifications admin console
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=shipments
+Group=shipments
+WorkingDirectory=/opt/shipments
+ExecStart=/usr/bin/node --env-file=/opt/shipments/.env src/admin/cli.js
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -37,10 +37,10 @@ test("migrations run once and are recorded", async t => {
     "SELECT table_name FROM information_schema.tables WHERE table_schema = $1", [db.schema]);
   for (const name of ["shipments", "packages", "tracking_events", "notifications", "accounts",
     "account_customer_codes", "static_contacts", "import_files", "admin_users", "admin_sessions",
-    "admin_log", "schema_migrations"]) {
+    "admin_log", "job_runs", "schema_migrations"]) {
     assert.ok(tables.includes(name), `table ${name} exists`);
   }
-  assert.deepEqual(await db.column("SELECT name FROM schema_migrations"), ["001_schema.sql"]);
+  assert.deepEqual(await db.column("SELECT name FROM schema_migrations ORDER BY name"), ["001_schema.sql", "002_operations.sql"]);
 });
 
 test("a failing migration changes nothing and isn't recorded, so the next run tries it again", async t => {

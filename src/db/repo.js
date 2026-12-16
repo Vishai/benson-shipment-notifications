@@ -29,6 +29,45 @@ export async function recordImportFile(db, { fileName, sha256, shipmentsCount = 
     [fileName, sha256, shipmentsCount, error]);
 }
 
+/** Record a file that couldn't be imported (no checksum: its content isn't marked as imported). */
+export async function recordImportFailure(db, { fileName, error }) {
+  return db.value(
+    "INSERT INTO import_files (file_name, sha256, error) VALUES ($1, NULL, $2) RETURNING id",
+    [fileName, String(error).slice(0, 2000)]);
+}
+
+// ---------- background job runs (worker, backup) ----------
+
+/** A job run starts. @returns {Promise<number>} its id */
+export async function startJobRun(db, job, { at = new Date() } = {}) {
+  return db.value("INSERT INTO job_runs (job, started_at) VALUES ($1, $2) RETURNING id", [job, toIso(at)]);
+}
+
+/** A job run ends, well (ok) or not (error says why). */
+export async function finishJobRun(db, id, { ok, summary = null, error = null }, { at = new Date() } = {}) {
+  await db.run(
+    "UPDATE job_runs SET finished_at = $1, ok = $2, summary = $3, error = $4 WHERE id = $5",
+    [toIso(at), !!ok, summary == null ? null : String(summary).slice(0, 1000),
+      error == null ? null : String(error).slice(0, 2000), id]);
+}
+
+/**
+ * Runs left unfinished by a process that stopped (crash, restart, power cut) are closed as failed,
+ * so they don't look like a run still going. Called when the worker starts.
+ */
+export async function closeUnfinishedJobRuns(db, jobs, { at = new Date() } = {}) {
+  return db.run(
+    `UPDATE job_runs SET finished_at = $1, ok = false, error = 'The worker stopped during this run.'
+      WHERE finished_at IS NULL AND job = ANY($2::text[])`, [toIso(at), jobs]);
+}
+
+/** Delete job runs older than `days`. @returns {Promise<number>} how many */
+export async function pruneJobRuns(db, days, { at = new Date() } = {}) {
+  return db.run("DELETE FROM job_runs WHERE started_at < $1::timestamptz - make_interval(days => $2)", [toIso(at), days]);
+}
+
+const toIso = at => (at instanceof Date ? at : new Date(at)).toISOString();
+
 // ---------- shipments and packages ----------
 
 /**

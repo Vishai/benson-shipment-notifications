@@ -1,0 +1,11 @@
+# Runs the database backup every night at 2:30 (server time). If the server was off then,
+# it runs as soon as it is back on (Persistent).
+[Unit]
+Description=Shipment notifications database backup, nightly
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

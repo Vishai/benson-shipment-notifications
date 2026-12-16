@@ -115,6 +115,9 @@ export async function importFolder(db, dir, { settleSeconds = 30, now = Date.now
     } catch (err) {
       result = { fileName: f, error: err.message };
       moveTo(path, join(dir, "failed"));
+      // Recorded for the dashboard and the stop alert. If the database itself is the problem,
+      // this fails too: the file is still in failed/, and the run's error says why.
+      await repo.recordImportFailure(db, { fileName: f, error: err.message }).catch(() => {});
     }
     results.push(result);
   }
