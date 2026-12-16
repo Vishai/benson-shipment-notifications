@@ -26,6 +26,29 @@ root, so the app can't change its own code) and runs as the system user `shipmen
 runs it: the worker and the admin console as services that restart if they stop, the health
 check every 15 minutes and the backup every night as timers. The unit files are in `deploy/`.
 
+**Quick install.** On the PC, put the server settings in `.env.server` (git-ignored; see the
+table below, with `DATABASE_URL=postgres://shipments:__DB_PASSWORD__@127.0.0.1:5432/shipments`)
+and run `bash scripts/build-release.sh`. Copy the package to the server, then:
+
+```
+tar -xzf shipments-<version>.tar.gz
+sudo bash shipments-<version>/deploy/install.sh
+rm -rf shipments-<version> shipments-<version>.tar.gz    # the package holds the keys
+```
+
+`deploy/install.sh` does every step of this section, including the Pace SFTP login below:
+- Node.js 24, PostgreSQL, the app user and folders;
+- the database, with a generated password written into `.env`;
+- migrations;
+- services and timers;
+- a first backup and an admin user.
+
+It ends with checks (services running, admin console answering, FedEx login) and prints the new
+passwords once. Run with a newer package, it backs up the database, replaces the code, keeps
+`.env` and the data, migrates and restarts.
+
+The manual steps:
+
 ```
 # User, folders, settings (.env readable by the app user only)
 sudo useradd --system --home-dir /opt/shipments --no-create-home --shell /usr/sbin/nologin shipments
