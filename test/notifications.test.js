@@ -1,23 +1,23 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openDb } from "../src/db/index.js";
 import * as repo from "../src/db/repo.js";
 import { eventForStatus, parseEventList, DEFAULT_EVENTS } from "../src/notifications/events.js";
 import { planNotifications, planCompletedDelivery } from "../src/notifications/planner.js";
+import { testDb } from "./helpers/db.js";
 
 const OPTIONS = { emailEvents: DEFAULT_EVENTS, smsEvents: DEFAULT_EVENTS };
 const DELIVERED_AT = { deliveredAt: "2026-12-08T14:00:00Z" };
 
 /** A shipment with one tracking number. Returns ids and a helper to simulate a FedEx status change. */
-function setup(fields = {}, options = OPTIONS) {
-  const db = openDb(":memory:");
-  const shipmentId = repo.upsertShipment(db, {
+async function setup(t, fields = {}, options = OPTIONS) {
+  const db = await testDb(t);
+  const shipmentId = await repo.upsertShipment(db, {
     pace_shipment_id: 1, job: "J1", customer_code: "MAIN01", email: "office@example.com", ...fields,
   });
-  const packageId = repo.addPackage(db, shipmentId, "111");
-  const step = (code, status = {}) => {
-    const pkg = repo.getPackages(db, shipmentId).find(p => p.id === packageId);
-    repo.recordTrackingStatus(db, packageId, { code, ...status });
+  const packageId = await repo.addPackage(db, shipmentId, "111");
+  const step = async (code, status = {}) => {
+    const pkg = await repo.getPackage(db, packageId);
+    await repo.recordTrackingStatus(db, packageId, { code, ...status });
     return planNotifications(db,
       [{ packageId, shipmentId, trackingNumber: "111", from: pkg.status_code, to: code, status: { code, ...status } }],
       options);
@@ -27,9 +27,9 @@ function setup(fields = {}, options = OPTIONS) {
 }
 
 /** A Bilt shipment: its customer code mapped to the Bilt account. */
-function biltSetup(fields = {}) {
-  const s = setup({ customer_code: "BILT01", mobile_phone: "(404) 555-0199", ...fields });
-  repo.mapCustomerCode(s.db, "BILT01", s.account("Bilt").id);
+async function biltSetup(t, fields = {}) {
+  const s = await setup(t, { customer_code: "BILT01", mobile_phone: "(404) 555-0199", ...fields });
+  await repo.mapCustomerCode(s.db, "BILT01", (await s.account("Bilt")).id);
   return s;
 }
 
@@ -58,230 +58,243 @@ test("event lists: unknown names dropped, or rejected when strict", () => {
   assert.throws(() => parseEventList("in-transit", { strict: true }), /Unknown notification event\(s\): in-transit/);
 });
 
+
 // ---------- the shipment recipient ----------
 
-test("a Main shipment gets one email per step, in order; label created and picked up are off by default", () => {
-  const { step } = setup();
-  assert.deepEqual(summary(step("OC")), [], "label created: off by default");
-  assert.deepEqual(summary(step("PU")), [], "picked up: off by default");
-  assert.deepEqual(summary(step("IT")), ["in_transit/email/recipient/pending"]);
-  assert.deepEqual(summary(step("AR")), [], "more in-transit scans: no repeat");
-  assert.deepEqual(summary(step("OD")), ["out_for_delivery/email/recipient/pending"]);
-  assert.deepEqual(summary(step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
+test("a Main shipment gets one email per step, in order; label created and picked up are off by default", async t => {
+  const { step } = await setup(t);
+  assert.deepEqual(summary(await step("OC")), [], "label created: off by default");
+  assert.deepEqual(summary(await step("PU")), [], "picked up: off by default");
+  assert.deepEqual(summary(await step("IT")), ["in_transit/email/recipient/pending"]);
+  assert.deepEqual(summary(await step("AR")), [], "more in-transit scans: no repeat");
+  assert.deepEqual(summary(await step("OD")), ["out_for_delivery/email/recipient/pending"]);
+  assert.deepEqual(summary(await step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
 });
 
-test("Bilt shipments also get a text; a missing mobile number is recorded as skipped", () => {
-  const { step } = biltSetup();
-  assert.deepEqual(summary(step("IT")), ["in_transit/email/recipient/pending", "in_transit/sms/recipient/pending"]);
+test("Bilt shipments also get a text; a missing mobile number is recorded as skipped", async t => {
+  const { step } = await biltSetup(t);
+  assert.deepEqual(summary(await step("IT")), ["in_transit/email/recipient/pending", "in_transit/sms/recipient/pending"]);
 
-  const other = biltSetup({ mobile_phone: null });
-  const planned = other.step("IT");
+  const other = await biltSetup(t, { mobile_phone: null });
+  const planned = await other.step("IT");
   assert.deepEqual(summary(planned), ["in_transit/email/recipient/pending", "in_transit/sms/recipient/skipped"]);
   assert.equal(planned[1].reason, "no mobile number");
 });
 
-test("no email address: recorded as skipped, not sent", () => {
-  const { step } = setup({ email: null });
-  const [p] = step("IT");
+test("no email address: recorded as skipped, not sent", async t => {
+  const { step } = await setup(t, { email: null });
+  const [p] = await step("IT");
   assert.equal(p.status, "skipped");
   assert.equal(p.reason, "no email address");
 });
 
-test("an unmapped customer code uses the default account (Main: email only)", () => {
-  const { step } = setup({ customer_code: "NEW99", mobile_phone: "(404) 555-0199" });
-  assert.deepEqual(summary(step("IT")), ["in_transit/email/recipient/pending"]);
+test("an unmapped customer code uses the default account (Main: email only)", async t => {
+  const { step } = await setup(t, { customer_code: "NEW99", mobile_phone: "(404) 555-0199" });
+  assert.deepEqual(summary(await step("IT")), ["in_transit/email/recipient/pending"]);
 });
 
-test("no step is sent after a later one (e.g. in transit after out for delivery)", () => {
-  const { step } = setup();
-  step("OD");
-  assert.deepEqual(summary(step("IT")), [], "re-routed back to in transit: no message");
+test("no step is sent after a later one (e.g. in transit after out for delivery)", async t => {
+  const { step } = await setup(t);
+  await step("OD");
+  assert.deepEqual(summary(await step("IT")), [], "re-routed back to in transit: no message");
 });
 
-test("a package first seen as delivered gets only the delivered message", () => {
-  const { step } = setup();
-  assert.deepEqual(summary(step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
+test("a package first seen as delivered gets only the delivered message", async t => {
+  const { step } = await setup(t);
+  assert.deepEqual(summary(await step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
 });
 
-test("an exception is sent once, and later progress still goes out", () => {
-  const { step } = setup();
-  step("IT");
-  assert.deepEqual(summary(step("DE")), ["exception/email/recipient/pending"]);
-  assert.deepEqual(summary(step("DY")), [], "second problem: no repeat");
-  assert.deepEqual(summary(step("OD")), ["out_for_delivery/email/recipient/pending"]);
+test("an exception is sent once, and later progress still goes out", async t => {
+  const { step } = await setup(t);
+  await step("IT");
+  assert.deepEqual(summary(await step("DE")), ["exception/email/recipient/pending"]);
+  assert.deepEqual(summary(await step("DY")), [], "second problem: no repeat");
+  assert.deepEqual(summary(await step("OD")), ["out_for_delivery/email/recipient/pending"]);
 });
 
-test("held at a FedEx location: off by default; when on, sent once and outside the step order", () => {
-  const off = setup();
-  assert.deepEqual(summary(off.step("HL")), []);
+test("held at a FedEx location: off by default; when on, sent once and outside the step order", async t => {
+  const off = await setup(t);
+  assert.deepEqual(summary(await off.step("HL")), []);
 
-  const { db, step, account } = setup();
-  repo.updateAccount(db, account("Main").id, { emailEvents: [...DEFAULT_EVENTS, "held_at_location"] });
-  step("OD");
-  assert.deepEqual(summary(step("HL")), ["held_at_location/email/recipient/pending"], "after a failed delivery attempt");
-  step("OD");
-  assert.deepEqual(summary(step("HL")), [], "held again after another attempt: no repeat");
-  assert.deepEqual(summary(step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
+  const { db, step, account } = await setup(t);
+  await repo.updateAccount(db, (await account("Main")).id, { emailEvents: [...DEFAULT_EVENTS, "held_at_location"] });
+  await step("OD");
+  assert.deepEqual(summary(await step("HL")), ["held_at_location/email/recipient/pending"], "after a failed delivery attempt");
+  await step("OD");
+  assert.deepEqual(summary(await step("HL")), [], "held again after another attempt: no repeat");
+  assert.deepEqual(summary(await step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
 });
 
-test("label created and picked up can be turned on, and keep the step order", () => {
-  const { db, step, account } = setup();
-  repo.updateAccount(db, account("Main").id, { emailEvents: ["label_created", "picked_up", "in_transit"] });
-  assert.deepEqual(summary(step("OC")), ["label_created/email/recipient/pending"]);
-  assert.deepEqual(summary(step("IT")), ["in_transit/email/recipient/pending"], "picked-up scan missed: fine");
-  assert.deepEqual(summary(step("PU")), [], "picked up after in transit: out of date");
+test("label created and picked up can be turned on, and keep the step order", async t => {
+  const { db, step, account } = await setup(t);
+  await repo.updateAccount(db, (await account("Main")).id, { emailEvents: ["label_created", "picked_up", "in_transit"] });
+  assert.deepEqual(summary(await step("OC")), ["label_created/email/recipient/pending"]);
+  assert.deepEqual(summary(await step("IT")), ["in_transit/email/recipient/pending"], "picked-up scan missed: fine");
+  assert.deepEqual(summary(await step("PU")), [], "picked up after in transit: out of date");
 });
 
-test("accounts choose their own events per channel", () => {
-  const { db, step, account } = setup();
-  repo.updateAccount(db, account("Main").id, { emailEvents: ["delivered"] });
-  assert.deepEqual(summary(step("IT")), []);
-  assert.deepEqual(summary(step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
+test("accounts choose their own events per channel", async t => {
+  const { db, step, account } = await setup(t);
+  await repo.updateAccount(db, (await account("Main")).id, { emailEvents: ["delivered"] });
+  assert.deepEqual(summary(await step("IT")), []);
+  assert.deepEqual(summary(await step("DL", DELIVERED_AT)), ["delivered/email/recipient/pending"]);
 });
 
-test("email can be switched off for an account", () => {
-  const { db, step, account } = setup();
-  repo.updateAccount(db, account("Main").id, { emailEnabled: false });
-  assert.deepEqual(summary(step("IT")), []);
+test("email can be switched off for an account", async t => {
+  const { db, step, account } = await setup(t);
+  await repo.updateAccount(db, (await account("Main")).id, { emailEnabled: false });
+  assert.deepEqual(summary(await step("IT")), []);
 });
 
-test("deleted shipments get nothing", () => {
-  const { step } = setup({ deleted: true });
-  assert.deepEqual(summary(step("IT")), []);
+test("deleted shipments get nothing", async t => {
+  const { step } = await setup(t, { deleted: true });
+  assert.deepEqual(summary(await step("IT")), []);
 });
 
-test("with two tracking numbers, delivered waits for both", () => {
-  const { db, shipmentId, packageId } = setup();
-  const second = repo.addPackage(db, shipmentId, "222");
-  const change = (pid, tn, code) => {
-    repo.recordTrackingStatus(db, pid, { code, ...(code === "DL" ? DELIVERED_AT : {}) });
+test("with two tracking numbers, delivered waits for both", async t => {
+  const { db, shipmentId, packageId } = await setup(t);
+  const second = await repo.addPackage(db, shipmentId, "222");
+  const change = async (pid, tn, code) => {
+    await repo.recordTrackingStatus(db, pid, { code, ...(code === "DL" ? DELIVERED_AT : {}) });
     return planNotifications(db, [{ packageId: pid, shipmentId, trackingNumber: tn, to: code }], OPTIONS);
   };
-  assert.deepEqual(summary(change(packageId, "111", "DL")), []);
-  assert.deepEqual(summary(change(second, "222", "DL")), ["delivered/email/recipient/pending"]);
+  assert.deepEqual(summary(await change(packageId, "111", "DL")), []);
+  assert.deepEqual(summary(await change(second, "222", "DL")), ["delivered/email/recipient/pending"]);
 });
 
-test("a number no longer tracked announces nothing (label voided while FedEx was being asked)", () => {
-  const { db, shipmentId, packageId } = setup();
-  repo.syncPackages(db, shipmentId, ["222"]); // reprinted: 111 stopped
-  repo.recordTrackingStatus(db, packageId, { code: "DE" });
-  assert.deepEqual(planNotifications(db, [{ packageId, shipmentId, trackingNumber: "111", to: "DE" }], OPTIONS), []);
+test("planning inside a caller's transaction is undone with it", async t => {
+  const { db, shipmentId, packageId } = await setup(t);
+  await assert.rejects(db.tx(async tx => {
+    await repo.recordTrackingStatus(tx, packageId, { code: "IT" });
+    const planned = await planNotifications(tx, [{ packageId, shipmentId, trackingNumber: "111", to: "IT" }], OPTIONS);
+    assert.equal(planned.length, 1);
+    throw new Error("crash before commit");
+  }), /crash before commit/);
+  assert.deepEqual(await repo.notificationsForShipment(db, shipmentId), [], "nothing queued");
+  assert.equal((await repo.getPackage(db, packageId)).status_code, null, "status not saved either");
 });
 
-test("delivered goes out when the last undelivered number is stopped instead of delivered", () => {
-  const { db, shipmentId, packageId } = setup();
-  repo.addPackage(db, shipmentId, "222");
-  repo.recordTrackingStatus(db, packageId, { code: "DL", at: "2026-12-08T13:59:00Z", ...DELIVERED_AT });
-  assert.deepEqual(summary(planNotifications(db, [{ packageId, shipmentId, trackingNumber: "111", to: "DL" }], OPTIONS)),
+test("a number no longer tracked announces nothing (label voided while FedEx was being asked)", async t => {
+  const { db, shipmentId, packageId } = await setup(t);
+  await repo.syncPackages(db, shipmentId, ["222"]); // reprinted: 111 stopped
+  await repo.recordTrackingStatus(db, packageId, { code: "DE" });
+  assert.deepEqual(await planNotifications(db, [{ packageId, shipmentId, trackingNumber: "111", to: "DE" }], OPTIONS), []);
+});
+
+test("delivered goes out when the last undelivered number is stopped instead of delivered", async t => {
+  const { db, shipmentId, packageId } = await setup(t);
+  await repo.addPackage(db, shipmentId, "222");
+  await repo.recordTrackingStatus(db, packageId, { code: "DL", at: "2026-12-08T13:59:00Z", ...DELIVERED_AT });
+  assert.deepEqual(summary(await planNotifications(db, [{ packageId, shipmentId, trackingNumber: "111", to: "DL" }], OPTIONS)),
     [], "222 not delivered yet");
-  assert.deepEqual(planCompletedDelivery(db, shipmentId, OPTIONS), [], "still waiting for 222");
+  assert.deepEqual(await planCompletedDelivery(db, shipmentId, OPTIONS), [], "still waiting for 222");
 
-  repo.syncPackages(db, shipmentId, ["111"]); // 222's label voided in a newer export
-  const planned = planCompletedDelivery(db, shipmentId, OPTIONS);
+  await repo.syncPackages(db, shipmentId, ["111"]); // 222's label voided in a newer export
+  const planned = await planCompletedDelivery(db, shipmentId, OPTIONS);
   assert.deepEqual(summary(planned), ["delivered/email/recipient/pending"]);
   assert.equal(planned[0].trackingNumber, "111");
-  assert.deepEqual(planCompletedDelivery(db, shipmentId, OPTIONS), [], "only once");
+  assert.deepEqual(await planCompletedDelivery(db, shipmentId, OPTIONS), [], "only once");
 
   // Timed by the delivery itself, so the age limit still applies.
-  const late = setup();
-  repo.addPackage(late.db, late.shipmentId, "222");
-  repo.recordTrackingStatus(late.db, late.packageId, { code: "DL", at: "2026-12-01T10:00:00Z", deliveredAt: "2026-12-01T10:00:00Z" });
-  repo.syncPackages(late.db, late.shipmentId, ["111"]);
-  const [old] = planCompletedDelivery(late.db, late.shipmentId,
+  const late = await setup(t);
+  await repo.addPackage(late.db, late.shipmentId, "222");
+  await repo.recordTrackingStatus(late.db, late.packageId, { code: "DL", at: "2026-12-01T10:00:00Z", deliveredAt: "2026-12-01T10:00:00Z" });
+  await repo.syncPackages(late.db, late.shipmentId, ["111"]);
+  const [old] = await planCompletedDelivery(late.db, late.shipmentId,
     { ...OPTIONS, maxEventAgeHours: 48, now: Date.parse("2026-12-08T12:00:00Z") });
   assert.equal(old.status, "skipped");
 
   // Nothing delivered, everything stopped: no message.
-  const none = setup();
-  repo.syncPackages(none.db, none.shipmentId, []);
-  assert.deepEqual(planCompletedDelivery(none.db, none.shipmentId, OPTIONS), []);
+  const none = await setup(t);
+  await repo.syncPackages(none.db, none.shipmentId, []);
+  assert.deepEqual(await planCompletedDelivery(none.db, none.shipmentId, OPTIONS), []);
 });
 
 // ---------- static contacts ----------
 
-test("static contacts get every shipment of their account, whoever the recipient is", () => {
-  const { db, step, account } = biltSetup();
-  const ops = repo.addStaticContact(db, account("Bilt").id, { name: "Bilt Ops", email: "ops@bilt.example" });
-  const planned = step("IT");
+test("static contacts get every shipment of their account, whoever the recipient is", async t => {
+  const { db, step, account } = await biltSetup(t);
+  const ops = await repo.addStaticContact(db, (await account("Bilt")).id, { name: "Bilt Ops", email: "ops@bilt.example" });
+  const planned = await step("IT");
   assert.deepEqual(summary(planned), [
     "in_transit/email/recipient/pending", "in_transit/sms/recipient/pending",
     `in_transit/email/contact:${ops}/pending`,
   ]);
   assert.equal(planned[2].recipient, "ops@bilt.example");
   assert.equal(planned[2].contactId, ops);
-  assert.deepEqual(summary(step("AR")), [], "no repeats for contacts either");
+  assert.deepEqual(summary(await step("AR")), [], "no repeats for contacts either");
 
   // A second Bilt shipment, different recipient: the contact gets that one too.
-  const sid2 = repo.upsertShipment(db, { pace_shipment_id: 2, job: "J2", customer_code: "BILT01", email: "other@example.com" });
-  const pid2 = repo.addPackage(db, sid2, "222");
-  repo.recordTrackingStatus(db, pid2, { code: "OD" });
-  const second = planNotifications(db, [{ packageId: pid2, shipmentId: sid2, trackingNumber: "222", to: "OD" }], OPTIONS);
+  const sid2 = await repo.upsertShipment(db, { pace_shipment_id: 2, job: "J2", customer_code: "BILT01", email: "other@example.com" });
+  const pid2 = await repo.addPackage(db, sid2, "222");
+  await repo.recordTrackingStatus(db, pid2, { code: "OD" });
+  const second = await planNotifications(db, [{ packageId: pid2, shipmentId: sid2, trackingNumber: "222", to: "OD" }], OPTIONS);
   assert.ok(summary(second).includes(`out_for_delivery/email/contact:${ops}/pending`));
 });
 
-test("static contacts of another account get nothing", () => {
-  const { db, step, account } = setup(); // Main shipment
-  repo.addStaticContact(db, account("Bilt").id, { name: "Bilt Ops", email: "ops@bilt.example" });
-  assert.deepEqual(summary(step("IT")), ["in_transit/email/recipient/pending"]);
+test("static contacts of another account get nothing", async t => {
+  const { db, step, account } = await setup(t); // Main shipment
+  await repo.addStaticContact(db, (await account("Bilt")).id, { name: "Bilt Ops", email: "ops@bilt.example" });
+  assert.deepEqual(summary(await step("IT")), ["in_transit/email/recipient/pending"]);
 });
 
-test("static contacts: own events, texts only when enabled, inactive ones skipped, missing address logged", () => {
-  const { db, step, account } = biltSetup();
-  const bilt = account("Bilt").id;
-  const dl = repo.addStaticContact(db, bilt, { name: "Delivered only", email: "d@bilt.example", emailEvents: ["delivered"] });
-  const sms = repo.addStaticContact(db, bilt, { name: "Texter", mobilePhone: "(404) 555-0124", smsEnabled: true });
-  const off = repo.addStaticContact(db, bilt, { name: "Gone", email: "gone@bilt.example" });
-  repo.updateStaticContact(db, off, { active: false });
-  const noEmail = repo.addStaticContact(db, bilt, { name: "No Email", emailEnabled: true });
+test("static contacts: own events, texts only when enabled, inactive ones skipped, missing address logged", async t => {
+  const { db, step, account } = await biltSetup(t);
+  const bilt = (await account("Bilt")).id;
+  const dl = await repo.addStaticContact(db, bilt, { name: "Delivered only", email: "d@bilt.example", emailEvents: ["delivered"] });
+  const sms = await repo.addStaticContact(db, bilt, { name: "Texter", mobilePhone: "(404) 555-0124", smsEnabled: true });
+  const off = await repo.addStaticContact(db, bilt, { name: "Gone", email: "gone@bilt.example" });
+  await repo.updateStaticContact(db, off, { active: false });
+  const noEmail = await repo.addStaticContact(db, bilt, { name: "No Email", emailEnabled: true });
 
-  const it = summary(step("IT"));
+  const it = summary(await step("IT"));
   assert.ok(!it.some(s => s.includes(`contact:${dl}`)), "delivered-only contact skips in transit");
   assert.ok(it.includes(`in_transit/sms/contact:${sms}/pending`));
   assert.ok(!it.some(s => s.includes(`contact:${off}`)), "inactive contact gets nothing");
   assert.ok(it.includes(`in_transit/email/contact:${noEmail}/skipped`));
 
-  const done = summary(step("DL", DELIVERED_AT));
+  const done = summary(await step("DL", DELIVERED_AT));
   assert.ok(done.includes(`delivered/email/contact:${dl}/pending`));
 });
 
-test("a contact added after another is deleted never inherits that contact's history", () => {
-  const { db, step, account, shipmentId } = biltSetup();
-  const bilt = account("Bilt").id;
-  const old = repo.addStaticContact(db, bilt, { name: "Old", email: "old@bilt.example" });
-  assert.ok(summary(step("OD")).includes(`out_for_delivery/email/contact:${old}/pending`));
-  repo.deleteStaticContact(db, old);
-  assert.equal(repo.notificationsForShipment(db, shipmentId).find(n => n.audience === `contact:${old}`).contact_id,
+test("a contact added after another is deleted never inherits that contact's history", async t => {
+  const { db, step, account, shipmentId } = await biltSetup(t);
+  const bilt = (await account("Bilt")).id;
+  const old = await repo.addStaticContact(db, bilt, { name: "Old", email: "old@bilt.example" });
+  assert.ok(summary(await step("OD")).includes(`out_for_delivery/email/contact:${old}/pending`));
+  await repo.deleteStaticContact(db, old);
+  assert.equal((await repo.notificationsForShipment(db, shipmentId)).find(n => n.audience === `contact:${old}`).contact_id,
     null, "history kept");
 
-  const replacement = repo.addStaticContact(db, bilt, { name: "New", email: "new@bilt.example" });
+  const replacement = await repo.addStaticContact(db, bilt, { name: "New", email: "new@bilt.example" });
   assert.notEqual(replacement, old, "ids are never reused");
-  assert.deepEqual(repo.notifiedEvents(db, shipmentId, "email", repo.contactAudience(replacement)), []);
-  assert.throws(() => repo.deleteStaticContact(db, old), /not found/);
+  assert.deepEqual(await repo.notifiedEvents(db, shipmentId, "email", repo.contactAudience(replacement)), []);
+  await assert.rejects(repo.deleteStaticContact(db, old), /not found/);
 });
 
 // ---------- old statuses ----------
 
-test("a status that is too old when first seen is recorded as skipped, not announced", () => {
+test("a status that is too old when first seen is recorded as skipped, not announced", async t => {
   const now = Date.parse("2026-12-10T12:00:00Z");
-  const { step, db, shipmentId } = setup({}, { ...OPTIONS, maxEventAgeHours: 48, now });
-  const [p] = step("DL", { at: "2026-12-05T12:00:00Z", deliveredAt: "2026-12-05T12:00:00Z" });
+  const { step, db, shipmentId } = await setup(t, {}, { ...OPTIONS, maxEventAgeHours: 48, now });
+  const [p] = await step("DL", { at: "2026-12-05T12:00:00Z", deliveredAt: "2026-12-05T12:00:00Z" });
   assert.equal(p.status, "skipped");
   assert.match(p.reason, /FedEx status is 120 hours old/);
-  assert.equal(repo.notificationsForShipment(db, shipmentId)[0].status, "skipped");
+  assert.equal((await repo.notificationsForShipment(db, shipmentId))[0].status, "skipped");
 
-  const fresh = setup({}, { ...OPTIONS, maxEventAgeHours: 48, now });
-  assert.equal(fresh.step("IT", { at: "2026-12-10T09:00:00Z" })[0].status, "pending");
-  assert.equal(fresh.step("OD", { at: "not a date" })[0].status, "pending", "unreadable time: sent");
+  const fresh = await setup(t, {}, { ...OPTIONS, maxEventAgeHours: 48, now });
+  assert.equal((await fresh.step("IT", { at: "2026-12-10T09:00:00Z" }))[0].status, "pending");
+  assert.equal((await fresh.step("OD", { at: "not a date" }))[0].status, "pending", "unreadable time: sent");
 });
 
 // ---------- queue ----------
 
-test("queued notifications are listed for sending", () => {
-  const { step, db } = setup();
-  step("IT");
-  const pending = repo.pendingNotifications(db, "email");
+test("queued notifications are listed for sending", async t => {
+  const { step, db } = await setup(t);
+  await step("IT");
+  const pending = await repo.pendingNotifications(db, "email");
   assert.equal(pending.length, 1);
   assert.equal(pending[0].recipient, "office@example.com");
   assert.equal(pending[0].audience, "recipient");
-  assert.equal(repo.pendingNotifications(db, "sms").length, 0);
+  assert.equal((await repo.pendingNotifications(db, "sms")).length, 0);
 });

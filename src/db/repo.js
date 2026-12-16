@@ -1,9 +1,9 @@
 // Data access used by the import, tracking and notification steps.
-// All functions take an open database (from openDb) as the first argument.
+// All functions take an open database (from openDb), or a transaction (tx), as the first
+// argument, and return promises.
 import { EVENTS, parseEventList } from "../notifications/events.js";
 
 const now = () => new Date().toISOString();
-const bool = v => (v ? 1 : 0);
 
 const SHIPMENT_FIELDS = [
   "job", "customer_code", "dsf_order_id", "dsf_shipping_detail_id", "ship_via_id",
@@ -12,18 +12,21 @@ const SHIPMENT_FIELDS = [
   "promise_date", "shipped", "deleted", "pace_last_modified", "import_file_id",
 ];
 
+/** "$1, $2, …, $n" */
+const placeholders = (n, from = 1) => Array.from({ length: n }, (_, i) => `$${i + from}`).join(", ");
+
 // ---------- import files ----------
 
 /** Has a file with this content already been imported? */
-export function isFileImported(db, sha256) {
-  return !!db.prepare("SELECT 1 FROM import_files WHERE sha256 = ?").get(sha256);
+export async function isFileImported(db, sha256) {
+  return (await db.one("SELECT 1 FROM import_files WHERE sha256 = $1", [sha256])) != null;
 }
 
 /** Record an imported file. Returns its id. */
-export function recordImportFile(db, { fileName, sha256, shipmentsCount = 0, error = null }) {
-  return db.prepare(
-    "INSERT INTO import_files (file_name, sha256, shipments_count, error) VALUES (?, ?, ?, ?)"
-  ).run(fileName, sha256, shipmentsCount, error).lastInsertRowid;
+export async function recordImportFile(db, { fileName, sha256, shipmentsCount = 0, error = null }) {
+  return db.value(
+    "INSERT INTO import_files (file_name, sha256, shipments_count, error) VALUES ($1, $2, $3, $4) RETURNING id",
+    [fileName, sha256, shipmentsCount, error]);
 }
 
 // ---------- shipments and packages ----------
@@ -31,32 +34,32 @@ export function recordImportFile(db, { fileName, sha256, shipmentsCount = 0, err
 /**
  * Insert a shipment, or update it if Pace sent it before.
  * @param {object} s fields named as in SHIPMENT_FIELDS, plus pace_shipment_id
- * @returns {number} the shipment's id
+ * @returns {Promise<number>} the shipment's id
  */
-export function upsertShipment(db, s) {
+export async function upsertShipment(db, s) {
   if (s.pace_shipment_id == null) throw new Error("pace_shipment_id is required");
   if (s.job == null) throw new Error("job is required");
   const row = { pace_shipment_id: s.pace_shipment_id };
   for (const f of SHIPMENT_FIELDS) row[f] = s[f] ?? null;
-  row.shipped = bool(s.shipped);
-  row.deleted = bool(s.deleted);
+  row.shipped = !!s.shipped;
+  row.deleted = !!s.deleted;
   row.updated_at = now();
 
-  const cols = ["pace_shipment_id", ...SHIPMENT_FIELDS, "updated_at"];
-  const updates = [...SHIPMENT_FIELDS, "updated_at"].map(c => `${c} = excluded.${c}`).join(", ");
-  return db.prepare(
-    `INSERT INTO shipments (${cols.join(", ")}) VALUES (${cols.map(c => "@" + c).join(", ")})
+  const cols = Object.keys(row);
+  const updates = cols.filter(c => c !== "pace_shipment_id").map(c => `${c} = EXCLUDED.${c}`).join(", ");
+  return db.value(
+    `INSERT INTO shipments (${cols.join(", ")}) VALUES (${placeholders(cols.length)})
      ON CONFLICT (pace_shipment_id) DO UPDATE SET ${updates}
-     RETURNING id`
-  ).get(row).id;
+     RETURNING id`,
+    Object.values(row));
 }
 
 export function getShipmentByPaceId(db, paceShipmentId) {
-  return db.prepare("SELECT * FROM shipments WHERE pace_shipment_id = ?").get(paceShipmentId);
+  return db.one("SELECT * FROM shipments WHERE pace_shipment_id = $1", [paceShipmentId]);
 }
 
 export function getShipment(db, id) {
-  return db.prepare("SELECT * FROM shipments WHERE id = ?").get(id);
+  return db.one("SELECT * FROM shipments WHERE id = $1", [id]);
 }
 
 /** Tracking numbers are stored without spaces ("7712 3456 7890" → "771234567890"). */
@@ -65,18 +68,18 @@ export const normalizeTrackingNumber = tn => String(tn ?? "").replace(/\s+/g, ""
 /**
  * Add a tracking number to a shipment. If it is already there it is kept, and tracked again
  * if it had been stopped.
- * @returns {number} the package's id
+ * @returns {Promise<number>} the package's id
  */
-export function addPackage(db, shipmentId, trackingNumber, paceCartonId = null) {
+export async function addPackage(db, shipmentId, trackingNumber, paceCartonId = null) {
   const tn = normalizeTrackingNumber(trackingNumber);
   if (!tn) throw new Error("tracking number is empty");
-  return db.prepare(
-    `INSERT INTO packages (shipment_id, tracking_number, pace_carton_id) VALUES (?, ?, ?)
+  return db.value(
+    `INSERT INTO packages (shipment_id, tracking_number, pace_carton_id) VALUES ($1, $2, $3)
      ON CONFLICT (shipment_id, tracking_number)
-       DO UPDATE SET pace_carton_id = COALESCE(excluded.pace_carton_id, pace_carton_id),
-                     active = 1, updated_at = ?
-     RETURNING id`
-  ).get(shipmentId, tn, paceCartonId, now()).id;
+       DO UPDATE SET pace_carton_id = COALESCE(EXCLUDED.pace_carton_id, packages.pace_carton_id),
+                     active = true, updated_at = $4
+     RETURNING id`,
+    [shipmentId, tn, paceCartonId, now()]);
 }
 
 /**
@@ -86,24 +89,25 @@ export function addPackage(db, shipmentId, trackingNumber, paceCartonId = null) 
  * voided label would keep being tracked and "delivered" would wait for it forever. (When the
  * numbers left are all delivered, the caller re-plans "delivered": see importer.js.)
  * @param {string[]} trackingNumbers the shipment's numbers in the export ([] = none to track)
- * @returns {{ packageIds: number[], stopped: number }}
+ * @returns {Promise<{ packageIds: number[], stopped: number }>}
  */
-export function syncPackages(db, shipmentId, trackingNumbers) {
+export async function syncPackages(db, shipmentId, trackingNumbers) {
   const keep = [...new Set(trackingNumbers.map(normalizeTrackingNumber).filter(Boolean))];
-  const packageIds = keep.map(tn => addPackage(db, shipmentId, tn));
-  const notIn = keep.length ? `AND tracking_number NOT IN (${keep.map(() => "?").join(", ")})` : "";
-  const stopped = db.prepare(
-    `UPDATE packages SET active = 0, updated_at = ? WHERE shipment_id = ? AND active = 1 ${notIn}`
-  ).run(now(), shipmentId, ...keep).changes;
+  const packageIds = [];
+  for (const tn of keep) packageIds.push(await addPackage(db, shipmentId, tn));
+  const stopped = await db.run(
+    `UPDATE packages SET active = false, updated_at = $1
+      WHERE shipment_id = $2 AND active AND NOT (tracking_number = ANY($3::text[]))`,
+    [now(), shipmentId, keep]);
   return { packageIds, stopped };
 }
 
 export function getPackages(db, shipmentId) {
-  return db.prepare("SELECT * FROM packages WHERE shipment_id = ? ORDER BY id").all(shipmentId);
+  return db.all("SELECT * FROM packages WHERE shipment_id = $1 ORDER BY id", [shipmentId]);
 }
 
 export function getPackage(db, id) {
-  return db.prepare("SELECT * FROM packages WHERE id = ?").get(id);
+  return db.one("SELECT * FROM packages WHERE id = $1", [id]);
 }
 
 /**
@@ -112,36 +116,35 @@ export function getPackage(db, id) {
  * @param {string|null} checkedBefore ISO time: skip packages checked at or after this
  */
 export function packagesToCheck(db, limit = 500, checkedBefore = null) {
-  return db.prepare(
+  return db.all(
     `SELECT p.*, s.customer_code, s.pace_shipment_id
        FROM packages p JOIN shipments s ON s.id = p.shipment_id
-      WHERE p.active = 1 AND p.delivered_at IS NULL AND s.deleted = 0
-        AND (? IS NULL OR p.last_checked_at IS NULL OR p.last_checked_at < ?)
-      ORDER BY p.last_checked_at IS NOT NULL, p.last_checked_at
-      LIMIT ?`
-  ).all(checkedBefore, checkedBefore, limit);
+      WHERE p.active AND p.delivered_at IS NULL AND NOT s.deleted
+        AND ($1::timestamptz IS NULL OR p.last_checked_at IS NULL OR p.last_checked_at < $1)
+      ORDER BY p.last_checked_at NULLS FIRST, p.id
+      LIMIT $2`,
+    [checkedBefore, limit]);
 }
 
 /**
  * Packages still not delivered long after they were added (lost, returned, or a bad tracking
  * number): due to be stopped with stopTracking.
- * @returns {Array<{ id: number, shipment_id: number, tracking_number: string }>}
+ * @returns {Promise<Array<{ id: number, shipment_id: number, tracking_number: string }>>}
  */
 export function stalePackages(db, maxAgeDays) {
   const cutoff = new Date(Date.now() - maxAgeDays * 86_400_000).toISOString();
-  return db.prepare(
+  return db.all(
     `SELECT id, shipment_id, tracking_number FROM packages
-      WHERE active = 1 AND delivered_at IS NULL AND created_at < ? ORDER BY shipment_id, id`
-  ).all(cutoff);
+      WHERE active AND delivered_at IS NULL AND created_at < $1 ORDER BY shipment_id, id`,
+    [cutoff]);
 }
 
-/** Stop tracking these packages (history is kept). @returns {number} how many were stopped */
-export function stopTracking(db, packageIds) {
+/** Stop tracking these packages (history is kept). @returns {Promise<number>} how many were stopped */
+export async function stopTracking(db, packageIds) {
   if (!packageIds.length) return 0;
-  return db.prepare(
-    `UPDATE packages SET active = 0, updated_at = ?
-      WHERE active = 1 AND id IN (${packageIds.map(() => "?").join(", ")})`
-  ).run(now(), ...packageIds).changes;
+  return db.run(
+    "UPDATE packages SET active = false, updated_at = $1 WHERE active AND id = ANY($2::integer[])",
+    [now(), packageIds]);
 }
 
 /**
@@ -149,46 +152,44 @@ export function stopTracking(db, packageIds) {
  * code changed.
  * @param {{ code: string, description?: string, at?: string, location?: string,
  *           estimatedDelivery?: string, deliveredAt?: string }} status
- * @returns {boolean} true if the status changed
+ * @returns {Promise<boolean>} true if the status changed
  */
 export function recordTrackingStatus(db, packageId, status) {
-  return db.transaction(() => {
-    const pkg = db.prepare("SELECT status_code FROM packages WHERE id = ?").get(packageId);
+  return db.tx(async tx => {
+    const pkg = await tx.one("SELECT status_code FROM packages WHERE id = $1", [packageId]);
     if (!pkg) throw new Error(`package ${packageId} not found`);
     const changed = pkg.status_code !== status.code;
     const t = now();
     // A delivered package must get a delivery time, even if FedEx left it out: the package is
     // then no longer checked, and "delivered" for the shipment can go out.
     const deliveredAt = status.deliveredAt ?? (status.code === "DL" ? (status.at ?? t) : null);
-    db.prepare(
-      `UPDATE packages SET status_code = ?, status_description = ?, status_at = ?,
-              estimated_delivery = ?, delivered_at = COALESCE(?, delivered_at),
-              last_checked_at = ?, check_error = NULL, updated_at = ?
-        WHERE id = ?`
-    ).run(status.code, status.description ?? null, status.at ?? null,
-      status.estimatedDelivery ?? null, deliveredAt, t, t, packageId);
+    await tx.run(
+      `UPDATE packages SET status_code = $1, status_description = $2, status_at = $3,
+              estimated_delivery = $4, delivered_at = COALESCE($5, delivered_at),
+              last_checked_at = $6, check_error = NULL, updated_at = $6
+        WHERE id = $7`,
+      [status.code, status.description ?? null, status.at ?? null,
+        status.estimatedDelivery ?? null, deliveredAt, t, packageId]);
     if (changed) {
-      db.prepare(
+      await tx.run(
         `INSERT INTO tracking_events (package_id, status_code, status_description, event_at, location)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(packageId, status.code, status.description ?? null, status.at ?? null, status.location ?? null);
+         VALUES ($1, $2, $3, $4, $5)`,
+        [packageId, status.code, status.description ?? null, status.at ?? null, status.location ?? null]);
     }
     return changed;
-  }).immediate();
+  });
 }
 
 /** Save a failed FedEx check so it shows in the admin screen. */
-export function recordTrackingError(db, packageId, message) {
-  const t = now();
-  db.prepare("UPDATE packages SET last_checked_at = ?, check_error = ?, updated_at = ? WHERE id = ?")
-    .run(t, String(message), t, packageId);
+export async function recordTrackingError(db, packageId, message) {
+  await db.run("UPDATE packages SET last_checked_at = $1, check_error = $2, updated_at = $1 WHERE id = $3",
+    [now(), String(message), packageId]);
 }
 
 /** Active tracking numbers of a shipment that are not delivered yet. */
 export function undeliveredPackageCount(db, shipmentId) {
-  return db.prepare(
-    "SELECT COUNT(*) FROM packages WHERE shipment_id = ? AND active = 1 AND delivered_at IS NULL"
-  ).pluck().get(shipmentId);
+  return db.value(
+    "SELECT count(*) FROM packages WHERE shipment_id = $1 AND active AND delivered_at IS NULL", [shipmentId]);
 }
 
 // ---------- notifications ----------
@@ -202,41 +203,39 @@ export const contactAudience = contactId => `contact:${contactId}`;
  * @param {{ shipmentId: number, event: string, channel: 'email'|'sms',
  *           audience?: string, contactId?: number|null, recipient?: string|null }} n
  */
-export function claimNotification(db, { shipmentId, event, channel, audience = "recipient", contactId = null, recipient }) {
+export async function claimNotification(db, { shipmentId, event, channel, audience = "recipient", contactId = null, recipient }) {
   if (!EVENTS.includes(event)) throw new Error(`Unknown notification event: ${event}`);
-  const row = db.prepare(
+  return db.value(
     `INSERT INTO notifications (shipment_id, event, channel, audience, contact_id, recipient)
-     VALUES (?, ?, ?, ?, ?, ?)
+     VALUES ($1, $2, $3, $4, $5, $6)
      ON CONFLICT (shipment_id, event, channel, audience) DO NOTHING
-     RETURNING id`
-  ).get(shipmentId, event, channel, audience, contactId, recipient ?? "");
-  return row ? row.id : null;
+     RETURNING id`,
+    [shipmentId, event, channel, audience, contactId, recipient ?? ""]);
 }
 
 /**
  * @param {string|null} providerMessageId e.g. SendGrid's X-Message-Id
  * @param {string|null} sentTo the address(es) actually used (may differ from `recipient`)
  */
-export function markNotificationSent(db, id, providerMessageId = null, sentTo = null) {
-  const t = now();
-  db.prepare(
-    `UPDATE notifications SET status = 'sent', attempts = attempts + 1, provider_message_id = ?,
-            sent_to = ?, error = NULL, sent_at = ?, last_attempt_at = ?, claimed_at = NULL WHERE id = ?`
-  ).run(providerMessageId, sentTo, t, t, id);
+export async function markNotificationSent(db, id, providerMessageId = null, sentTo = null) {
+  await db.run(
+    `UPDATE notifications SET status = 'sent', attempts = attempts + 1, provider_message_id = $1,
+            sent_to = $2, error = NULL, sent_at = $3, last_attempt_at = $3, claimed_at = NULL WHERE id = $4`,
+    [providerMessageId, sentTo, now(), id]);
 }
 
 /** A send that won't be retried (e.g. the provider refused the address). */
-export function markNotificationFailed(db, id, message) {
-  db.prepare(
-    `UPDATE notifications SET status = 'failed', attempts = attempts + 1, error = ?,
-            last_attempt_at = ?, claimed_at = NULL WHERE id = ?`
-  ).run(String(message), now(), id);
+export async function markNotificationFailed(db, id, message) {
+  await db.run(
+    `UPDATE notifications SET status = 'failed', attempts = attempts + 1, error = $1,
+            last_attempt_at = $2, claimed_at = NULL WHERE id = $3`,
+    [String(message), now(), id]);
 }
 
 /** Record that a notification was deliberately not sent (e.g. no email address). */
-export function markNotificationSkipped(db, id, reason) {
-  db.prepare("UPDATE notifications SET status = 'skipped', error = ?, claimed_at = NULL WHERE id = ?")
-    .run(String(reason), id);
+export async function markNotificationSkipped(db, id, reason) {
+  await db.run("UPDATE notifications SET status = 'skipped', error = $1, claimed_at = NULL WHERE id = $2",
+    [String(reason), id]);
 }
 
 // ---------- sending ----------
@@ -246,104 +245,102 @@ export function markNotificationSkipped(db, id, reason) {
 
 /** Pending notifications of a channel that no other sender is working on, oldest first. */
 export function sendableNotifications(db, channel, { limit = 1000, leaseCutoff }) {
-  return db.prepare(
+  return db.all(
     `SELECT * FROM notifications
-      WHERE channel = ? AND status = 'pending' AND (claimed_at IS NULL OR claimed_at < ?)
-      ORDER BY id LIMIT ?`
-  ).all(channel, leaseCutoff, limit);
+      WHERE channel = $1 AND status = 'pending' AND (claimed_at IS NULL OR claimed_at < $2)
+      ORDER BY id LIMIT $3`,
+    [channel, leaseCutoff, limit]);
 }
 
 /** Claim a notification for sending. @returns the row, or null if it's taken or no longer pending */
 export function claimForSending(db, id, { at = now(), leaseCutoff }) {
-  return db.prepare(
-    `UPDATE notifications SET claimed_at = ?
-      WHERE id = ? AND status = 'pending' AND (claimed_at IS NULL OR claimed_at < ?)
-      RETURNING *`
-  ).get(at, id, leaseCutoff) ?? null;
+  return db.one(
+    `UPDATE notifications SET claimed_at = $1
+      WHERE id = $2 AND status = 'pending' AND (claimed_at IS NULL OR claimed_at < $3)
+      RETURNING *`,
+    [at, id, leaseCutoff]);
 }
 
 /** Give a claimed notification back untouched (e.g. the run stopped before sending it). */
-export function releaseNotification(db, id) {
-  db.prepare("UPDATE notifications SET claimed_at = NULL WHERE id = ?").run(id);
+export async function releaseNotification(db, id) {
+  await db.run("UPDATE notifications SET claimed_at = NULL WHERE id = $1", [id]);
 }
 
 /**
  * A send failed in a way worth retrying (rate limit, provider down). It stays pending for the
  * next run, unless this was attempt number maxAttempts: then it is marked failed.
- * @returns {{ status: string, attempts: number }}
+ * @returns {Promise<{ status: string, attempts: number }>}
  */
 export function recordSendRetry(db, id, message, maxAttempts) {
-  return db.prepare(
+  return db.one(
     `UPDATE notifications
-        SET attempts = attempts + 1, error = ?, last_attempt_at = ?, claimed_at = NULL,
-            status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE status END
-      WHERE id = ? RETURNING status, attempts`
-  ).get(String(message), now(), maxAttempts, id);
+        SET attempts = attempts + 1, error = $1, last_attempt_at = $2, claimed_at = NULL,
+            status = CASE WHEN attempts + 1 >= $3 THEN 'failed' ELSE status END
+      WHERE id = $4 RETURNING status, attempts`,
+    [String(message), now(), maxAttempts, id]);
 }
 
 /**
  * Resend a failed notification (admin console): it goes back to the queue with a fresh attempt
  * count. The sender still re-checks everything before sending (shipment, account, superseded).
  * requeued_at restarts the "waited too long" clock.
- * @returns {boolean} false if it isn't failed (already resent, sent or skipped)
+ * @returns {Promise<boolean>} false if it isn't failed (already resent, sent or skipped)
  */
-export function requeueNotification(db, id) {
-  return db.prepare(
+export async function requeueNotification(db, id) {
+  return (await db.run(
     `UPDATE notifications
-        SET status = 'pending', attempts = 0, error = NULL, claimed_at = NULL, requeued_at = ?
-      WHERE id = ? AND status = 'failed'`
-  ).run(now(), id).changes === 1;
+        SET status = 'pending', attempts = 0, error = NULL, claimed_at = NULL, requeued_at = $1
+      WHERE id = $2 AND status = 'failed'`,
+    [now(), id])) === 1;
 }
 
 export function getNotification(db, id) {
-  return db.prepare("SELECT * FROM notifications WHERE id = ?").get(id);
+  return db.one("SELECT * FROM notifications WHERE id = $1", [id]);
 }
 
 /** Events and their status for one audience of a shipment on one channel. */
 export function notificationStatuses(db, shipmentId, channel, audience = "recipient") {
-  return db.prepare(
-    "SELECT id, event, status FROM notifications WHERE shipment_id = ? AND channel = ? AND audience = ? ORDER BY id"
-  ).all(shipmentId, channel, audience);
+  return db.all(
+    "SELECT id, event, status FROM notifications WHERE shipment_id = $1 AND channel = $2 AND audience = $3 ORDER BY id",
+    [shipmentId, channel, audience]);
 }
 
 /** How many notifications of a channel have a status (e.g. pending emails). */
 export function countNotifications(db, channel, status) {
-  return db.prepare("SELECT COUNT(*) FROM notifications WHERE channel = ? AND status = ?").pluck().get(channel, status);
+  return db.value("SELECT count(*) FROM notifications WHERE channel = $1 AND status = $2", [channel, status]);
 }
 
 /** FedEx status changes of a shipment's tracked numbers, newest first. */
 export function trackingEventsForShipment(db, shipmentId) {
-  return db.prepare(
+  return db.all(
     `SELECT e.*, p.tracking_number FROM tracking_events e JOIN packages p ON p.id = e.package_id
-      WHERE p.shipment_id = ? AND p.active = 1 ORDER BY e.id DESC`
-  ).all(shipmentId);
+      WHERE p.shipment_id = $1 AND p.active ORDER BY e.id DESC`,
+    [shipmentId]);
 }
 
 /** Failed notifications that can be retried. */
 export function failedNotifications(db, maxAttempts = 3) {
-  return db.prepare(
-    "SELECT * FROM notifications WHERE status = 'failed' AND attempts < ? ORDER BY id"
-  ).all(maxAttempts);
+  return db.all("SELECT * FROM notifications WHERE status = 'failed' AND attempts < $1 ORDER BY id", [maxAttempts]);
 }
 
 /** Events already recorded (any status) for one audience of a shipment on one channel. */
 export function notifiedEvents(db, shipmentId, channel, audience = "recipient") {
-  return db.prepare(
-    "SELECT event FROM notifications WHERE shipment_id = ? AND channel = ? AND audience = ?"
-  ).pluck().all(shipmentId, channel, audience);
+  return db.column(
+    "SELECT event FROM notifications WHERE shipment_id = $1 AND channel = $2 AND audience = $3 ORDER BY id",
+    [shipmentId, channel, audience]);
 }
 
 /** Notifications waiting to be sent, oldest first. */
 export function pendingNotifications(db, channel = null, limit = 500) {
-  return db.prepare(
-    `SELECT * FROM notifications WHERE status = 'pending' AND (? IS NULL OR channel = ?)
-      ORDER BY id LIMIT ?`
-  ).all(channel, channel, limit);
+  return db.all(
+    `SELECT * FROM notifications WHERE status = 'pending' AND ($1::text IS NULL OR channel = $1)
+      ORDER BY id LIMIT $2`,
+    [channel, limit]);
 }
 
 /** Every notification of a shipment, in order (activity log). */
 export function notificationsForShipment(db, shipmentId) {
-  return db.prepare("SELECT * FROM notifications WHERE shipment_id = ? ORDER BY id").all(shipmentId);
+  return db.all("SELECT * FROM notifications WHERE shipment_id = $1 ORDER BY id", [shipmentId]);
 }
 
 // ---------- accounts, customer codes, static contacts ----------
@@ -371,7 +368,7 @@ function columnValues(fields, columns) {
   for (const [key, column] of Object.entries(columns)) {
     if (fields[key] === undefined) continue;
     let v = fields[key];
-    if (BOOL_FIELDS.has(key)) v = bool(v);
+    if (BOOL_FIELDS.has(key)) v = !!v;
     else if (EVENT_FIELDS.has(key)) v = v == null ? null : parseEventList(v, { strict: true }).join(",");
     else if (typeof v === "string") v = v.trim() || null;
     values[column] = v;
@@ -379,26 +376,28 @@ function columnValues(fields, columns) {
   return values;
 }
 
+// Table and column names here come from the constants above, never from user input.
 function insertRow(db, table, values) {
   const cols = Object.keys(values);
-  return db.prepare(
-    `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${cols.map(c => "@" + c).join(", ")}) RETURNING id`
-  ).get(values).id;
+  return db.value(
+    `INSERT INTO ${table} (${cols.join(", ")}) VALUES (${placeholders(cols.length)}) RETURNING id`,
+    Object.values(values));
 }
 
-function updateRow(db, table, id, values) {
-  const sets = [...Object.keys(values).map(c => `${c} = @${c}`), "updated_at = @updated_at"];
-  const changes = db.prepare(`UPDATE ${table} SET ${sets.join(", ")} WHERE id = @id`)
-    .run({ ...values, updated_at: now(), id }).changes;
-  if (!changes) throw new Error(`${table} ${id} not found`);
+async function updateRow(db, table, id, values) {
+  const cols = Object.keys(values);
+  const sets = [...cols.map((c, i) => `${c} = $${i + 1}`), `updated_at = $${cols.length + 1}`];
+  const changed = await db.run(`UPDATE ${table} SET ${sets.join(", ")} WHERE id = $${cols.length + 2}`,
+    [...Object.values(values), now(), id]);
+  if (!changed) throw new Error(`${table} ${id} not found`);
 }
 
 const eventsOrNull = v => (v == null ? null : parseEventList(v));
 
 function accountFromRow(r) {
   return {
-    id: r.id, name: r.name, isDefault: !!r.is_default,
-    emailEnabled: !!r.email_enabled, smsEnabled: !!r.sms_enabled,
+    id: r.id, name: r.name, isDefault: r.is_default,
+    emailEnabled: r.email_enabled, smsEnabled: r.sms_enabled,
     emailEvents: eventsOrNull(r.email_events), smsEvents: eventsOrNull(r.sms_events), notes: r.notes,
   };
 }
@@ -406,88 +405,89 @@ function accountFromRow(r) {
 function contactFromRow(r) {
   return {
     id: r.id, accountId: r.account_id, name: r.name, email: r.email, mobilePhone: r.mobile_phone,
-    emailEnabled: !!r.email_enabled, smsEnabled: !!r.sms_enabled,
+    emailEnabled: r.email_enabled, smsEnabled: r.sms_enabled,
     emailEvents: eventsOrNull(r.email_events), smsEvents: eventsOrNull(r.sms_events),
-    active: !!r.active, notes: r.notes,
+    active: r.active, notes: r.notes,
   };
 }
 
 /**
  * Create an account. Fields: name, isDefault, emailEnabled (default true), smsEnabled
  * (default false), emailEvents, smsEvents, notes. Making it the default unsets the old default.
- * @returns {number} the account's id
+ * @returns {Promise<number>} the account's id
  */
 export function createAccount(db, fields) {
-  return db.transaction(() => {
+  return db.tx(async tx => {
     const values = columnValues({ emailEnabled: true, smsEnabled: false, ...fields }, ACCOUNT_COLUMNS);
-    if (values.is_default) db.prepare("UPDATE accounts SET is_default = 0 WHERE is_default = 1").run();
-    return insertRow(db, "accounts", values);
-  }).immediate();
+    if (values.is_default) await tx.run("UPDATE accounts SET is_default = false WHERE is_default");
+    return insertRow(tx, "accounts", values);
+  });
 }
 
 /** Change some of an account's fields (same names as createAccount). */
 export function updateAccount(db, id, fields) {
-  db.transaction(() => {
+  return db.tx(async tx => {
     const values = columnValues(fields, ACCOUNT_COLUMNS);
-    if (values.is_default === 0 && getAccount(db, id)?.isDefault) {
+    if (values.is_default === false && (await getAccount(tx, id))?.isDefault) {
       throw new Error("Make another account the default instead of unsetting the default one");
     }
-    if (values.is_default) db.prepare("UPDATE accounts SET is_default = 0 WHERE is_default = 1 AND id <> ?").run(id);
-    updateRow(db, "accounts", id, values);
-  }).immediate();
+    if (values.is_default) await tx.run("UPDATE accounts SET is_default = false WHERE is_default AND id <> $1", [id]);
+    await updateRow(tx, "accounts", id, values);
+  });
 }
 
 /** Delete an account with its customer codes and static contacts (not the default one). */
-export function deleteAccount(db, id) {
-  const account = getAccount(db, id);
+export async function deleteAccount(db, id) {
+  const account = await getAccount(db, id);
   if (!account) throw new Error(`accounts ${id} not found`);
   if (account.isDefault) throw new Error("The default account can't be deleted");
-  db.prepare("DELETE FROM accounts WHERE id = ?").run(id);
+  await db.run("DELETE FROM accounts WHERE id = $1 AND NOT is_default", [id]);
 }
 
-export function getAccount(db, id) {
-  const r = db.prepare("SELECT * FROM accounts WHERE id = ?").get(id);
+export async function getAccount(db, id) {
+  const r = await db.one("SELECT * FROM accounts WHERE id = $1", [id]);
   return r ? accountFromRow(r) : null;
 }
 
-export function getAccountByName(db, name) {
-  const r = db.prepare("SELECT * FROM accounts WHERE name = ?").get(String(name).trim());
+/** Account names are unique in any case: "bilt" finds "Bilt". */
+export async function getAccountByName(db, name) {
+  const r = await db.one("SELECT * FROM accounts WHERE lower(name) = lower($1)", [String(name).trim()]);
   return r ? accountFromRow(r) : null;
 }
 
-export function listAccounts(db) {
-  return db.prepare("SELECT * FROM accounts ORDER BY is_default DESC, name").all().map(accountFromRow);
+export async function listAccounts(db) {
+  return (await db.all("SELECT * FROM accounts ORDER BY is_default DESC, lower(name), id")).map(accountFromRow);
 }
 
 /** Send a Pace customer code's shipments to an account (moves it if it was mapped elsewhere). */
-export function mapCustomerCode(db, customerCode, accountId) {
+export async function mapCustomerCode(db, customerCode, accountId) {
   const code = String(customerCode ?? "").trim();
   if (!code) throw new Error("customer code is empty");
-  db.prepare(
-    `INSERT INTO account_customer_codes (customer_code, account_id) VALUES (?, ?)
-     ON CONFLICT (customer_code) DO UPDATE SET account_id = excluded.account_id`
-  ).run(code, accountId);
+  await db.run(
+    `INSERT INTO account_customer_codes (customer_code, account_id) VALUES ($1, $2)
+     ON CONFLICT (customer_code) DO UPDATE SET account_id = EXCLUDED.account_id`,
+    [code, accountId]);
 }
 
 /** Remove a customer code's mapping: its shipments go back to the default account. */
-export function unmapCustomerCode(db, customerCode) {
-  db.prepare("DELETE FROM account_customer_codes WHERE customer_code = ?").run(String(customerCode).trim());
+export async function unmapCustomerCode(db, customerCode) {
+  await db.run("DELETE FROM account_customer_codes WHERE customer_code = $1", [String(customerCode).trim()]);
 }
 
 export function customerCodesForAccount(db, accountId) {
-  return db.prepare("SELECT customer_code FROM account_customer_codes WHERE account_id = ? ORDER BY customer_code")
-    .pluck().all(accountId);
+  return db.column(
+    "SELECT customer_code FROM account_customer_codes WHERE account_id = $1 ORDER BY customer_code", [accountId]);
 }
 
 /** The account for a customer code: the mapped one, else the default. null if there is none. */
-export function accountForCustomerCode(db, customerCode) {
+export async function accountForCustomerCode(db, customerCode) {
   const code = String(customerCode ?? "").trim();
   const mapped = code
-    ? db.prepare(
+    ? await db.one(
       `SELECT a.* FROM account_customer_codes c JOIN accounts a ON a.id = c.account_id
-        WHERE c.customer_code = ?`).get(code)
-    : undefined;
-  const r = mapped ?? db.prepare("SELECT * FROM accounts WHERE is_default = 1").get();
+        WHERE c.customer_code = $1`, [code])
+    : null;
+  const r = mapped ?? await db.one("SELECT * FROM accounts WHERE is_default");
   return r ? accountFromRow(r) : null;
 }
 
@@ -495,7 +495,7 @@ export function accountForCustomerCode(db, customerCode) {
  * Add a static contact to an account. Fields: name, email, mobilePhone, emailEnabled
  * (default: on when there is an email), smsEnabled (default off: texts need the person's
  * consent), emailEvents / smsEvents (default: the account's), active, notes.
- * @returns {number} the contact's id
+ * @returns {Promise<number>} the contact's id
  */
 export function addStaticContact(db, accountId, fields) {
   const values = columnValues(
@@ -505,26 +505,26 @@ export function addStaticContact(db, accountId, fields) {
 
 /** Change some of a static contact's fields (same names as addStaticContact). */
 export function updateStaticContact(db, id, fields) {
-  updateRow(db, "static_contacts", id, columnValues(fields, CONTACT_COLUMNS));
+  return updateRow(db, "static_contacts", id, columnValues(fields, CONTACT_COLUMNS));
 }
 
 /**
  * Delete a static contact. Their notification history stays (contact_id set to NULL); ids are
  * never reused, so a contact added later never counts as already notified.
  */
-export function deleteStaticContact(db, id) {
-  if (!db.prepare("DELETE FROM static_contacts WHERE id = ?").run(id).changes) {
+export async function deleteStaticContact(db, id) {
+  if (!await db.run("DELETE FROM static_contacts WHERE id = $1", [id])) {
     throw new Error(`static_contacts ${id} not found`);
   }
 }
 
-export function getStaticContact(db, id) {
-  const r = db.prepare("SELECT * FROM static_contacts WHERE id = ?").get(id);
+export async function getStaticContact(db, id) {
+  const r = await db.one("SELECT * FROM static_contacts WHERE id = $1", [id]);
   return r ? contactFromRow(r) : null;
 }
 
-export function listStaticContacts(db, accountId, { activeOnly = false } = {}) {
-  return db.prepare(
-    `SELECT * FROM static_contacts WHERE account_id = ? ${activeOnly ? "AND active = 1" : ""} ORDER BY name, id`
-  ).all(accountId).map(contactFromRow);
+export async function listStaticContacts(db, accountId, { activeOnly = false } = {}) {
+  return (await db.all(
+    `SELECT * FROM static_contacts WHERE account_id = $1 ${activeOnly ? "AND active" : ""} ORDER BY lower(name), id`,
+    [accountId])).map(contactFromRow);
 }

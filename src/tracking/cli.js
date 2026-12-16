@@ -19,7 +19,7 @@ const client = createFedexClient({
   apiKey: requireSetting(config.fedex.apiKey, "FEDEX_API_KEY"),
   secretKey: requireSetting(config.fedex.secretKey, "FEDEX_SECRET_KEY"),
 });
-const db = openDb(config.databaseFile);
+const db = await openDb(config.databaseUrl);
 
 async function once() {
   const started = new Date();
@@ -28,10 +28,12 @@ async function once() {
     limit: config.tracking.maxPerRun,
     minIntervalMinutes: config.tracking.minIntervalMinutes,
     maxAgeDays: config.tracking.maxAgeDays,
-    // Planned in the same transaction as the status change it comes from.
-    onChange: change => planned.push(...planNotifications(db, [change], config.notifications)),
+    // Planned in the same transaction (tx) as the status change it comes from.
+    onChange: async (tx, change) => { planned.push(...await planNotifications(tx, [change], config.notifications)); },
     // A shipment whose last undelivered number was stopped may be delivered now.
-    onPackagesStopped: shipmentId => planned.push(...planCompletedDelivery(db, shipmentId, config.notifications)),
+    onPackagesStopped: async (tx, shipmentId) => {
+      planned.push(...await planCompletedDelivery(tx, shipmentId, config.notifications));
+    },
   });
   console.log(`[${started.toISOString()}] checked ${s.checked}: ${s.changes.length} changed, `
     + `${s.unchanged} unchanged, ${s.errors.length} errors`
@@ -58,7 +60,10 @@ if (everyMinutes) {
   };
   loop();
 } else {
-  const s = await once();
-  db.close();
-  process.exitCode = s.aborted ? 1 : 0;
+  try {
+    const s = await once();
+    process.exitCode = s.aborted ? 1 : 0;
+  } finally {
+    await db.close();
+  }
 }

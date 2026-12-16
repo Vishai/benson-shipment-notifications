@@ -57,48 +57,50 @@ export function normalizeUsername(username) {
   return u;
 }
 
-/** @returns {number} the new user's id */
-export function createUser(db, username, password) {
+/** @returns {Promise<number>} the new user's id */
+export async function createUser(db, username, password) {
   const name = normalizeUsername(username);
   checkNewPassword(password);
-  if (findUser(db, name)) throw new Error(`The user "${name}" already exists.`);
-  return db.prepare("INSERT INTO admin_users (username, password_hash) VALUES (?, ?) RETURNING id")
-    .get(name, hashPassword(password)).id;
+  if (await findUser(db, name)) throw new Error(`The user "${name}" already exists.`);
+  return db.value("INSERT INTO admin_users (username, password_hash) VALUES ($1, $2) RETURNING id",
+    [name, hashPassword(password)]);
 }
 
+/** Usernames ignore case: "Court" finds "court". */
 export function findUser(db, username) {
-  return db.prepare("SELECT * FROM admin_users WHERE username = ?").get(String(username ?? "").trim()) ?? null;
+  return db.one("SELECT * FROM admin_users WHERE lower(username) = lower($1)", [String(username ?? "").trim()]);
 }
 
 export function getUser(db, id) {
-  return db.prepare("SELECT * FROM admin_users WHERE id = ?").get(id) ?? null;
+  return db.one("SELECT * FROM admin_users WHERE id = $1", [id]);
 }
 
 export function listUsers(db) {
-  return db.prepare("SELECT id, username, active, last_login_at, created_at FROM admin_users ORDER BY username").all();
+  return db.all("SELECT id, username, active, last_login_at, created_at FROM admin_users ORDER BY lower(username)");
 }
 
 /** Set a new password and sign the user out everywhere else (except keepSessionId, if given). */
-export function setPassword(db, userId, password, { keepSessionId = null } = {}) {
+export async function setPassword(db, userId, password, { keepSessionId = null } = {}) {
   checkNewPassword(password);
-  db.transaction(() => {
-    db.prepare("UPDATE admin_users SET password_hash = ?, updated_at = ? WHERE id = ?")
-      .run(hashPassword(password), now(), userId);
-    db.prepare("DELETE FROM admin_sessions WHERE user_id = ? AND id IS NOT ?").run(userId, keepSessionId);
-  }).immediate();
+  const hash = hashPassword(password);
+  await db.tx(async tx => {
+    await tx.run("UPDATE admin_users SET password_hash = $1, updated_at = $2 WHERE id = $3", [hash, now(), userId]);
+    await tx.run("DELETE FROM admin_sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2::integer",
+      [userId, keepSessionId]);
+  });
 }
 
 /** Switch a user on or off. Switching off signs them out. */
-export function setUserActive(db, userId, active) {
-  db.transaction(() => {
-    db.prepare("UPDATE admin_users SET active = ?, updated_at = ? WHERE id = ?").run(active ? 1 : 0, now(), userId);
-    if (!active) db.prepare("DELETE FROM admin_sessions WHERE user_id = ?").run(userId);
-  }).immediate();
+export async function setUserActive(db, userId, active) {
+  await db.tx(async tx => {
+    await tx.run("UPDATE admin_users SET active = $1, updated_at = $2 WHERE id = $3", [!!active, now(), userId]);
+    if (!active) await tx.run("DELETE FROM admin_sessions WHERE user_id = $1", [userId]);
+  });
 }
 
 /** The user if the username and password are right and the user is active, else null. */
-export function checkCredentials(db, username, password) {
-  const user = findUser(db, username);
+export async function checkCredentials(db, username, password) {
+  const user = await findUser(db, username);
   const ok = verifyPassword(password, user?.password_hash ?? DUMMY_HASH);
   return ok && user && user.active ? user : null;
 }
@@ -107,33 +109,34 @@ export function checkCredentials(db, username, password) {
 
 const tokenHash = token => createHash("sha256").update(String(token)).digest("hex");
 
-/** Start a session. @returns {{ token: string, session: object }} token goes into the cookie */
-export function createSession(db, userId, { hours = 12, at = Date.now() } = {}) {
+/** Start a session. @returns {Promise<{ token: string, session: object }>} token goes into the cookie */
+export async function createSession(db, userId, { hours = 12, at = Date.now() } = {}) {
   const token = randomBytes(32).toString("base64url");
   const csrf = randomBytes(24).toString("base64url");
+  const started = new Date(at).toISOString();
   const expiresAt = new Date(at + hours * 3_600_000).toISOString();
-  const session = db.prepare(
+  const session = await db.one(
     `INSERT INTO admin_sessions (token_hash, user_id, csrf_token, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?) RETURNING *`
-  ).get(tokenHash(token), userId, csrf, new Date(at).toISOString(), expiresAt);
-  db.prepare("UPDATE admin_users SET last_login_at = ? WHERE id = ?").run(new Date(at).toISOString(), userId);
-  db.prepare("DELETE FROM admin_sessions WHERE expires_at < ?").run(new Date(at).toISOString()); // tidy up
+     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+    [tokenHash(token), userId, csrf, started, expiresAt]);
+  await db.run("UPDATE admin_users SET last_login_at = $1 WHERE id = $2", [started, userId]);
+  await db.run("DELETE FROM admin_sessions WHERE expires_at < $1", [started]); // tidy up
   return { token, session };
 }
 
 /** The session and its user for a cookie token, or null if unknown, expired or the user is off. */
-export function getSession(db, token, { at = Date.now() } = {}) {
+export async function getSession(db, token, { at = Date.now() } = {}) {
   if (!token) return null;
-  const row = db.prepare(
+  const row = await db.one(
     `SELECT s.*, u.username, u.active FROM admin_sessions s JOIN admin_users u ON u.id = s.user_id
-      WHERE s.token_hash = ?`
-  ).get(tokenHash(token));
-  if (!row || !row.active || row.expires_at <= new Date(at).toISOString()) return null;
+      WHERE s.token_hash = $1`,
+    [tokenHash(token)]);
+  if (!row || !row.active || Date.parse(row.expires_at) <= at) return null;
   return row;
 }
 
-export function deleteSession(db, sessionId) {
-  db.prepare("DELETE FROM admin_sessions WHERE id = ?").run(sessionId);
+export async function deleteSession(db, sessionId) {
+  await db.run("DELETE FROM admin_sessions WHERE id = $1", [sessionId]);
 }
 
 /** Compare a submitted CSRF token with the session's, in constant time. */
@@ -177,11 +180,11 @@ export function createLoginThrottle({ maxFailures = 5, windowMinutes = 15 } = {}
 
 // ---------- change log ----------
 
-export function logAction(db, user, action, details = null) {
-  db.prepare("INSERT INTO admin_log (user_id, username, action, details) VALUES (?, ?, ?, ?)")
-    .run(user?.user_id ?? user?.id ?? null, user?.username ?? null, action, details);
+export async function logAction(db, user, action, details = null) {
+  await db.run("INSERT INTO admin_log (user_id, username, action, details) VALUES ($1, $2, $3, $4)",
+    [user?.user_id ?? user?.id ?? null, user?.username ?? null, action, details]);
 }
 
 export function recentLog(db, limit = 100) {
-  return db.prepare("SELECT * FROM admin_log ORDER BY id DESC LIMIT ?").all(limit);
+  return db.all("SELECT * FROM admin_log ORDER BY id DESC LIMIT $1", [limit]);
 }

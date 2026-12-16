@@ -33,13 +33,13 @@ if (args["dry-run"] && args.sandbox) fail("Use either --dry-run or --sandbox, no
 const mode = args["dry-run"] ? "dry-run" : args.sandbox ? "sandbox" : config.email.mode === "live" ? "live" : "off";
 if (everyMinutes && mode !== "live") fail("--every is only for sending (EMAIL_MODE=live)");
 
-const db = openDb(config.databaseFile);
+const db = await openDb(config.databaseUrl);
 
 if (mode === "off") {
-  const waiting = repo.countNotifications(db, "email", "pending");
+  const waiting = await repo.countNotifications(db, "email", "pending");
   console.log(`Email sending is off (EMAIL_MODE=off). ${waiting} email(s) waiting. `
     + "Run with --dry-run to see them; set EMAIL_MODE=live to send.");
-  db.close();
+  await db.close();
   process.exit(0);
 }
 
@@ -53,7 +53,7 @@ try {
     from = { email: requireSetting(config.email.from, "EMAIL_FROM"), name: config.email.fromName };
   }
 } catch (err) {
-  db.close();
+  await db.close();
   fail(err.message);
 }
 
@@ -86,9 +86,12 @@ if (everyMinutes) {
   };
   loop();
 } else {
-  const s = await once();
-  db.close();
-  process.exitCode = s.aborted ? 1 : 0;
+  try {
+    const s = await once();
+    process.exitCode = s.aborted ? 1 : 0;
+  } finally {
+    await db.close();
+  }
 }
 
 function fail(message) {

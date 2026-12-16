@@ -7,20 +7,29 @@ SMS) to start, more can be added.
 
 ## Setup
 
-Requires Node.js 22 or later.
+Requires Node.js 22 or later and PostgreSQL 16 or later (database in UTF8).
 
 ```
 npm install
-cp .env.example .env      # then fill in the FedEx keys
-npm run db:migrate        # creates data/app.db
-npm test
+cp .env.example .env      # then fill in DATABASE_URL and the FedEx keys
+npm run db:local          # this computer only: a PostgreSQL in data/postgres (leave it running)
+npm run db:migrate        # creates the tables
+npm test                  # starts its own throwaway PostgreSQL, nothing to set up
+```
+
+On the server, install PostgreSQL from Ubuntu's packages and create the database:
+
+```
+sudo -u postgres createuser --pwprompt shipments
+sudo -u postgres createdb --owner=shipments --encoding=UTF8 --template=template0 shipments
 ```
 
 ## Scripts
 
 | Command | What it does |
 |---|---|
-| `npm run db:migrate` | Creates the database or applies new migrations |
+| `npm run db:local` | Runs a PostgreSQL on this computer (port 5433, data in `data/postgres`) for trying the app; Ctrl+C stops it |
+| `npm run db:migrate` | Creates the tables or applies new migrations (`src/db/migrations/`) |
 | `npm run import` | Imports every .xml in the inbox folder (`data/inbox`), moving each to `processed/` or `failed/` (incomplete or invalid XML). A file changed in the last `IMPORT_SETTLE_SECONDS` may still be being written and is left for the next run |
 | `npm run import -- <file.xml>` | Imports one file and leaves it where it is |
 | `npm run track` | Checks FedEx for every package that is due (not delivered, not checked within `TRACK_MIN_INTERVAL_MINUTES`) and queues the notifications the status changes call for |
@@ -30,7 +39,9 @@ npm test
 | `npm run send -- --sandbox --limit 1` | Sends through SendGrid's sandbox to check the API key and sender; delivers nothing, changes nothing |
 | `npm run send -- --every 5` | Keeps sending, one run every 5 minutes |
 | `npm run email:preview` | Writes every email, filled with sample data, to `data/email-previews/` (open `index.html`) |
-| `npm test` | Runs the tests (in-memory database, no network) |
+| `npm run admin` | Starts the admin console (`ADMIN_HOST`:`ADMIN_PORT`) |
+| `npm run admin:user -- add <username>` | Adds an admin console user (also `list`, `reset`, `disable`, `enable`) |
+| `npm test` | Runs the tests against a throwaway PostgreSQL it starts itself (no network). With `TEST_DATABASE_URL` set, uses that PostgreSQL instead; each test works in its own schema and drops it |
 | `npm run fedex:test -- <trackingNumber>` | One FedEx token + tracking call using `.env` |
 
 ## Layout
@@ -38,15 +49,15 @@ npm test
 ```
 src/
   config.js          settings from environment variables
-  db/                SQLite: schema migrations and data access (repo.js)
+  db/                PostgreSQL: connection and transactions (index.js), migrations, data access (repo.js)
   import/            Pace XML import (parser, importer, CLI)
   tracking/          FedEx client, tracking checker, CLI
   notifications/     status → event mapping (events.js), notification planner
   email/             templates (Benson design), SendGrid client, sender, CLI, previews
-  admin/             admin screen                        (later)
+  admin/             admin console (plain Node web server, sign-in, pages)
 scripts/             one-off tools
 test/                tests
-data/                local database (not committed)
+data/                inbox, local PostgreSQL, email previews (not committed)
 ```
 
 ## Data model

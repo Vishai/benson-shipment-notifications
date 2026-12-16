@@ -5,7 +5,8 @@ import { DEFAULT_EVENTS, parseEventList } from "./notifications/events.js";
 import { isEmailAddress } from "./email/format.js";
 
 export const config = {
-  databaseFile: process.env.DATABASE_FILE || "data/app.db",
+  // PostgreSQL, e.g. postgres://shipments:password@127.0.0.1:5432/shipments. Required by every command.
+  databaseUrl: databaseUrlSetting("DATABASE_URL"),
   importDir: process.env.IMPORT_DIR || "data/inbox",
   // A file in the inbox changed less than this long ago may still be being written: wait.
   importSettleSeconds: numberSetting("IMPORT_SETTLE_SECONDS", 30, { max: 3600 }),
@@ -86,6 +87,19 @@ function urlSetting(name, fallback, example = "https://apis.fedex.com") {
     throw new Error(`Setting ${name} must be a full https:// address, e.g. ${example} (got "${raw}").`);
   }
   return raw.replace(/\/+$/, "");
+}
+
+/** An optional PostgreSQL address (postgres:// or postgresql://); unset or empty = null. */
+function databaseUrlSetting(name) {
+  const raw = process.env[name]?.trim();
+  if (!raw) return null;
+  let url;
+  try { url = new URL(raw); } catch { url = null; }
+  if (!url || !["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname || url.pathname.length < 2) {
+    // Don't echo the value: it may hold the database password.
+    throw new Error(`Setting ${name} must be a PostgreSQL address like postgres://user:password@127.0.0.1:5432/shipments.`);
+  }
+  return raw;
 }
 
 /** One of a fixed list of words (case-insensitive); unset or empty = the default. */

@@ -7,7 +7,7 @@ const CONFIG_URL = new URL("../src/config.js", import.meta.url).href;
 /** Load src/config.js in a fresh process with these settings; returns its config or the error. */
 function loadConfig(env) {
   const clean = Object.fromEntries(Object.entries(process.env)
-    .filter(([k]) => !/^(TRACK_|NOTIFY_|FEDEX_|DATABASE_FILE|IMPORT_|EMAIL_|SENDGRID_)/.test(k)));
+    .filter(([k]) => !/^(TRACK_|NOTIFY_|FEDEX_|DATABASE_|IMPORT_|EMAIL_|SENDGRID_|ADMIN_)/.test(k)));
   const code = `import(${JSON.stringify(CONFIG_URL)})
     .then(m => console.log(JSON.stringify(m.config)), e => { console.error(e.message); process.exit(3); })`;
   const r = spawnSync(process.execPath, ["-e", code], { env: { ...clean, ...env }, encoding: "utf8" });
@@ -76,4 +76,15 @@ test("email: off unless switched on; addresses and the logo address are checked 
   assert.match(loadConfig({ EMAIL_REDIRECT_TO: "me" }).error, /EMAIL_REDIRECT_TO must be a plain email address/);
   assert.match(loadConfig({ EMAIL_LOGO_URL: "http://example.com/logo.png" }).error, /EMAIL_LOGO_URL must be a full https:\/\/ address/);
   assert.match(loadConfig({ EMAIL_MAX_ATTEMPTS: "0" }).error, /EMAIL_MAX_ATTEMPTS must be a whole number from 1 to 20/);
+});
+
+test("the database address must be a PostgreSQL URL, and is never echoed back", () => {
+  assert.equal(loadConfig({}).config.databaseUrl, null, "unset: commands say it is missing when they start");
+  const url = "postgres://shipments:s3cret@127.0.0.1:5432/shipments";
+  assert.equal(loadConfig({ DATABASE_URL: url }).config.databaseUrl, url);
+  for (const bad of ["data/app.db", "mysql://u:pw@host/db", "postgres://", "postgres://u:s3cret@host"]) {
+    const { error } = loadConfig({ DATABASE_URL: bad });
+    assert.match(error ?? "", /DATABASE_URL must be a PostgreSQL address/, bad);
+    assert.ok(!error.includes("s3cret"), "password not shown");
+  }
 });

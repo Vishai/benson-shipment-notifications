@@ -10,13 +10,13 @@ import { openDb } from "../db/index.js";
 import * as auth from "./auth.js";
 
 const [command, username] = process.argv.slice(2);
-const db = openDb(config.databaseFile);
+const db = await openDb(config.databaseUrl);
 const actor = { username: "(command line)" };
 
 try {
   switch (command) {
     case "list": {
-      const users = auth.listUsers(db);
+      const users = await auth.listUsers(db);
       if (!users.length) console.log("No admin users yet.");
       for (const u of users) {
         console.log(`${u.username.padEnd(24)} ${u.active ? "active  " : "disabled"}  last sign-in: ${u.last_login_at ?? "never"}`);
@@ -25,24 +25,24 @@ try {
     }
     case "add": {
       const password = auth.generatePassword();
-      auth.createUser(db, username, password);
-      auth.logAction(db, actor, "Added admin user", auth.normalizeUsername(username));
+      await auth.createUser(db, username, password);
+      await auth.logAction(db, actor, "Added admin user", auth.normalizeUsername(username));
       printPassword(username, password);
       break;
     }
     case "reset": {
-      const user = auth.findUser(db, username) ?? fail(`No user "${username}".`);
+      const user = (await auth.findUser(db, username)) ?? fail(`No user "${username}".`);
       const password = auth.generatePassword();
-      auth.setPassword(db, user.id, password);
-      auth.logAction(db, actor, "Reset admin password", user.username);
+      await auth.setPassword(db, user.id, password);
+      await auth.logAction(db, actor, "Reset admin password", user.username);
       printPassword(user.username, password);
       break;
     }
     case "disable":
     case "enable": {
-      const user = auth.findUser(db, username) ?? fail(`No user "${username}".`);
-      auth.setUserActive(db, user.id, command === "enable");
-      auth.logAction(db, actor, command === "enable" ? "Enabled admin user" : "Disabled admin user", user.username);
+      const user = (await auth.findUser(db, username)) ?? fail(`No user "${username}".`);
+      await auth.setUserActive(db, user.id, command === "enable");
+      await auth.logAction(db, actor, command === "enable" ? "Enabled admin user" : "Disabled admin user", user.username);
       console.log(`${user.username} is now ${command === "enable" ? "active" : "disabled"}.`);
       break;
     }
@@ -52,7 +52,7 @@ try {
 } catch (err) {
   fail(err.message);
 } finally {
-  db.close();
+  await db.close();
 }
 
 function printPassword(name, password) {

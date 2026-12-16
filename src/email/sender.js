@@ -14,7 +14,7 @@ export const LEASE_MINUTES = 10; // a claim older than this is treated as abando
 const MAX_FAILURES_IN_A_ROW = 3; // SendGrid down or rate-limiting: stop the run, retry next time
 
 /**
- * @param {import("better-sqlite3").Database} db
+ * @param {import("../db/index.js").Db} db
  * @param {{ send: Function }|null} mailer from createSendGridClient (null for a dry run)
  * @param {object} options
  * @param {'live'|'dry-run'|'sandbox'} [options.mode] live: send and record. dry-run: send nothing,
@@ -49,25 +49,25 @@ export async function runEmailSender(db, mailer, options = {}) {
   const at = new Date(now).toISOString();
   let failuresInARow = 0;
 
-  for (const row of repo.sendableNotifications(db, "email", { limit, leaseCutoff })) {
-    const n = recording ? repo.claimForSending(db, row.id, { at, leaseCutoff }) : row;
+  for (const row of await repo.sendableNotifications(db, "email", { limit, leaseCutoff })) {
+    const n = recording ? await repo.claimForSending(db, row.id, { at, leaseCutoff }) : row;
     if (!n) continue; // another sender took it, or it was settled meanwhile
     summary.considered++;
     const base = { id: n.id, shipmentId: n.shipment_id, event: n.event, audience: n.audience };
 
     let plan;
     try {
-      plan = prepareEmail(db, n, { now, maxQueuedHours, emailEvents, logoUrl, accountTeamEmail, redirectTo });
+      plan = await prepareEmail(db, n, { now, maxQueuedHours, emailEvents, logoUrl, accountTeamEmail, redirectTo });
     } catch (err) { // a bug or bad data: keep it for a later run (up to maxAttempts)
       const message = `could not build the email: ${err.message}`;
-      const r = recording ? repo.recordSendRetry(db, n.id, message, maxAttempts) : { status: "pending" };
+      const r = recording ? await repo.recordSendRetry(db, n.id, message, maxAttempts) : { status: "pending" };
       summary[r.status === "failed" ? "failed" : "retrying"]++;
       summary.results.push({ ...base, status: r.status === "failed" ? "failed" : "retrying", reason: message });
       continue;
     }
 
     if (plan.skip) {
-      if (recording) repo.markNotificationSkipped(db, n.id, plan.skip);
+      if (recording) await repo.markNotificationSkipped(db, n.id, plan.skip);
       summary.skipped++;
       summary.results.push({ ...base, status: "skipped", reason: plan.skip });
       continue;
@@ -86,24 +86,24 @@ export async function runEmailSender(db, mailer, options = {}) {
         customArgs: { notification_id: n.id },
       });
       failuresInARow = 0;
-      if (recording) repo.markNotificationSent(db, n.id, messageId, plan.to.join(", "));
+      if (recording) await repo.markNotificationSent(db, n.id, messageId, plan.to.join(", "));
       summary.sent++;
       summary.results.push({ ...result, status: recording ? "sent" : "accepted by SendGrid sandbox", messageId });
     } catch (err) {
       const kind = err.kind ?? "transient";
       if (kind === "auth") { // every send would fail the same way: stop, keep the email as it was
-        if (recording) repo.releaseNotification(db, n.id);
+        if (recording) await repo.releaseNotification(db, n.id);
         summary.aborted = err.message;
         summary.results.push({ ...result, status: "not sent", reason: err.message });
         break;
       }
       if (kind === "rejected") {
-        if (recording) repo.markNotificationFailed(db, n.id, err.message);
+        if (recording) await repo.markNotificationFailed(db, n.id, err.message);
         summary.failed++;
         summary.results.push({ ...result, status: "failed", reason: err.message });
         continue;
       }
-      const r = recording ? repo.recordSendRetry(db, n.id, err.message, maxAttempts) : { status: "pending" };
+      const r = recording ? await repo.recordSendRetry(db, n.id, err.message, maxAttempts) : { status: "pending" };
       summary[r.status === "failed" ? "failed" : "retrying"]++;
       summary.results.push({ ...result, status: r.status === "failed" ? "failed" : "retrying", reason: err.message });
       if (++failuresInARow >= MAX_FAILURES_IN_A_ROW) {
@@ -117,15 +117,15 @@ export async function runEmailSender(db, mailer, options = {}) {
 
 /**
  * Decide whether a queued email should still go out, to whom, and build it.
- * @returns {{ skip: string }|{ to: string[], email: object, intendedFor?: string[] }}
+ * @returns {Promise<{ skip: string }|{ to: string[], email: object, intendedFor?: string[] }>}
  */
-export function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emailEvents = null, logoUrl, accountTeamEmail, redirectTo } = {}) {
+export async function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emailEvents = null, logoUrl, accountTeamEmail, redirectTo } = {}) {
   if (!TEMPLATE_EVENTS.includes(n.event)) return { skip: `no email template for "${n.event}"` };
 
-  const shipment = repo.getShipment(db, n.shipment_id);
+  const shipment = await repo.getShipment(db, n.shipment_id);
   if (!shipment) return { skip: "shipment no longer exists" };
   if (shipment.deleted) return { skip: "shipment was deleted in Pace before sending" };
-  const packages = repo.getPackages(db, shipment.id).filter(p => p.active);
+  const packages = (await repo.getPackages(db, shipment.id)).filter(p => p.active);
   if (!packages.length) return { skip: "the shipment's tracking number was removed or replaced before sending" };
 
   if (maxQueuedHours > 0) {
@@ -136,11 +136,11 @@ export function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emai
     }
   }
 
-  const later = supersededBy(n, repo.notificationStatuses(db, shipment.id, "email", n.audience));
+  const later = supersededBy(n, await repo.notificationStatuses(db, shipment.id, "email", n.audience));
   if (later) return { skip: `out of date: "${later}" is already sent or queued` };
 
   // Who it goes to, with the settings as they are now.
-  const account = repo.accountForCustomerCode(db, shipment.customer_code);
+  const account = await repo.accountForCustomerCode(db, shipment.customer_code);
   if (!account) return { skip: "no account for this shipment (no default account)" };
   const accountEvents = account.emailEvents ?? emailEvents;
   let address;
@@ -150,7 +150,7 @@ export function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emai
     if (accountEvents && !accountEvents.includes(n.event)) return { skip: `"${n.event}" emails are turned off for account ${account.name}` };
     address = shipment.email;
   } else {
-    const contact = n.contact_id != null ? repo.getStaticContact(db, n.contact_id) : null;
+    const contact = n.contact_id != null ? await repo.getStaticContact(db, n.contact_id) : null;
     if (!contact) return { skip: "static contact was removed before sending" };
     if (contact.accountId !== account.id) return { skip: `static contact ${contact.name} is not on this shipment's account (${account.name}) any more` };
     if (!contact.active) return { skip: `static contact ${contact.name} is inactive` };
@@ -162,7 +162,7 @@ export function prepareEmail(db, n, { now = Date.now(), maxQueuedHours = 0, emai
   const { valid, invalid } = parseEmailAddresses(address);
   if (!valid.length) return { skip: invalid.length ? `invalid email address: ${invalid.join(", ")}` : "no email address" };
 
-  const email = renderEmail(n.event, emailData(db, shipment, packages, isContact), { logoUrl, accountTeamEmail });
+  const email = renderEmail(n.event, await emailData(db, shipment, packages, isContact), { logoUrl, accountTeamEmail });
   if (redirectTo) {
     email.subject = `[TEST for ${valid.join(", ")}] ${email.subject}`;
     return { to: [redirectTo], email, intendedFor: valid };
@@ -185,8 +185,8 @@ function supersededBy(n, statuses) {
 }
 
 /** What the template shows, from the shipment as it is now. */
-export function emailData(db, shipment, packages, isContact) {
-  const events = repo.trackingEventsForShipment(db, shipment.id);
+export async function emailData(db, shipment, packages, isContact) {
+  const events = await repo.trackingEventsForShipment(db, shipment.id);
   let progress = 0;
   for (const e of events) {
     const step = STEP_OF_EVENT[eventForStatus(e.status_code)];

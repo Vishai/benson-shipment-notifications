@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openDb } from "../src/db/index.js";
 import * as repo from "../src/db/repo.js";
 import { createFedexClient, normalizeTrackResult } from "../src/tracking/fedexClient.js";
 import { runTrackingCheck } from "../src/tracking/checker.js";
 import { planCompletedDelivery } from "../src/notifications/planner.js";
 import { DEFAULT_EVENTS } from "../src/notifications/events.js";
+import { testDb } from "./helpers/db.js";
 
 // ---------- a fake FedEx ----------
 
@@ -51,12 +51,13 @@ function fakeFedex({ statuses = {}, script = [], tokenStatus = 200, echo = n => 
   return { client, calls };
 }
 
-function dbWithPackages(...trackingNumbers) {
-  const db = openDb(":memory:");
-  trackingNumbers.forEach((tn, i) => {
-    const sid = repo.upsertShipment(db, { pace_shipment_id: i + 1, job: `J${i + 1}`, customer_code: "MAIN01" });
-    repo.addPackage(db, sid, tn);
-  });
+/** A test database with one shipment per tracking number (ids 1, 2, … in order). */
+async function dbWithPackages(t, ...trackingNumbers) {
+  const db = await testDb(t);
+  for (const [i, tn] of trackingNumbers.entries()) {
+    const sid = await repo.upsertShipment(db, { pace_shipment_id: i + 1, job: `J${i + 1}`, customer_code: "MAIN01" });
+    await repo.addPackage(db, sid, tn);
+  }
   return db;
 }
 
@@ -152,8 +153,8 @@ test("client refuses more than 30 numbers in one request", async () => {
 
 // ---------- checker ----------
 
-test("checker records new statuses and reports each change once", async () => {
-  const db = dbWithPackages("111", "222");
+test("checker records new statuses and reports each change once", async t => {
+  const db = await dbWithPackages(t, "111", "222");
   const fedex = fakeFedex({ statuses: { "111": result("IT"), "222": result("OD") } });
 
   const first = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
@@ -165,127 +166,130 @@ test("checker records new statuses and reports each change once", async () => {
   assert.equal(second.unchanged, 2);
 });
 
-test("checker stops checking a package once it is delivered", async () => {
-  const db = dbWithPackages("111");
+test("checker stops checking a package once it is delivered", async t => {
+  const db = await dbWithPackages(t, "111");
   const statuses = { "111": result("OD") };
   const fedex = fakeFedex({ statuses });
   await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   statuses["111"] = result("DL");
   const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   assert.deepEqual(r.changes.map(c => [c.from, c.to]), [["OD", "DL"]]);
-  assert.ok(repo.getPackages(db, 1)[0].delivered_at);
+  assert.ok((await repo.getPackages(db, 1))[0].delivered_at);
 
   const after = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   assert.equal(after.checked, 0);
 });
 
-test("checker skips packages checked recently", async () => {
-  const db = dbWithPackages("111");
+test("checker skips packages checked recently", async t => {
+  const db = await dbWithPackages(t, "111");
   const fedex = fakeFedex();
   await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 60 });
   const again = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 60 });
   assert.equal(again.checked, 0);
 });
 
-test("checker sends at most 30 numbers per request", async () => {
+test("checker sends at most 30 numbers per request", async t => {
   const numbers = Array.from({ length: 65 }, (_, i) => String(1000 + i));
-  const db = dbWithPackages(...numbers);
+  const db = await dbWithPackages(t, ...numbers);
   const fedex = fakeFedex();
   const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   assert.equal(r.checked, 65);
   assert.deepEqual(fedex.calls.numbers.map(n => n.length), [30, 30, 5]);
 });
 
-test("checker saves per-number errors and keeps tracking those packages", async () => {
-  const db = dbWithPackages("111", "222");
+test("checker saves per-number errors and keeps tracking those packages", async t => {
+  const db = await dbWithPackages(t, "111", "222");
   const fedex = fakeFedex({ statuses: { "222": { error: true } } });
   const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   assert.equal(r.errors.length, 1);
-  const pkg = repo.getPackages(db, 2)[0];
+  const [pkg] = await repo.getPackages(db, 2);
   assert.match(pkg.check_error, /NOTFOUND/);
-  assert.equal(pkg.active, 1);
+  assert.equal(pkg.active, true);
 });
 
-test("checker stops the run if FedEx login fails, marks that batch and leaves later batches alone", async () => {
-  const db = dbWithPackages(...Array.from({ length: 35 }, (_, i) => String(1000 + i)));
+test("checker stops the run if FedEx login fails, marks that batch and leaves later batches alone", async t => {
+  const db = await dbWithPackages(t, ...Array.from({ length: 35 }, (_, i) => String(1000 + i)));
   const fedex = fakeFedex({ tokenStatus: 401 });
   const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0 });
   assert.match(r.aborted, /login failed/);
   assert.equal(fedex.calls.token, 1, "no second attempt for the next batch");
-  const errors = db.prepare("SELECT check_error FROM packages").pluck().all();
+  const errors = await db.column("SELECT check_error FROM packages");
   assert.equal(errors.filter(e => /login failed/.test(e ?? "")).length, 30, "first batch marked");
   assert.equal(errors.filter(e => e === null).length, 5, "second batch never tried");
 });
 
-test("checker leaves a package that was stopped while FedEx was being asked", async () => {
-  const db = dbWithPackages("111");
+test("checker leaves a package that was stopped while FedEx was being asked", async t => {
+  const db = await dbWithPackages(t, "111");
   const seen = [];
   // A new export voids the label while the FedEx request is on its way.
   const client = { track: async numbers => {
-    repo.syncPackages(db, 1, ["999"]);
+    await repo.syncPackages(db, 1, ["999"]);
     return numbers.map(n => ({ trackingNumber: n, status: { code: "DE", description: "Delivery exception" } }));
   } };
-  const r = await runTrackingCheck(db, client, { minIntervalMinutes: 0, onChange: c => seen.push(c) });
+  const r = await runTrackingCheck(db, client, { minIntervalMinutes: 0, onChange: (tx, c) => seen.push(c) });
   assert.equal(r.skipped, 1);
   assert.deepEqual(r.changes, []);
   assert.deepEqual(seen, [], "nothing planned");
-  assert.equal(repo.getPackages(db, 1).find(p => p.tracking_number === "111").status_code, null);
+  assert.equal((await repo.getPackages(db, 1)).find(p => p.tracking_number === "111").status_code, null);
 });
 
-test("checker hands each change to onChange, in the same transaction as the status", async () => {
-  const db = dbWithPackages("111", "222");
+test("checker hands each change to onChange, in the same transaction as the status", async t => {
+  const db = await dbWithPackages(t, "111", "222");
   const fedex = fakeFedex({ statuses: { "111": result("OD"), "222": result("IT") } });
 
   // The follow-up step fails for one package: its status change must not be saved without it,
   // and the other package still goes through.
-  const broken = c => { if (c.trackingNumber === "111") throw new Error("planner broke"); };
+  const broken = (tx, c) => { if (c.trackingNumber === "111") throw new Error("planner broke"); };
   const first = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0, onChange: broken });
   assert.deepEqual(first.changes.map(c => c.trackingNumber), ["222"]);
   assert.match(first.errors[0].error, /could not record status OD: planner broke/);
-  const pkg = repo.getPackages(db, 1)[0];
+  const [pkg] = await repo.getPackages(db, 1);
   assert.equal(pkg.status_code, null, "rolled back");
   assert.match(pkg.check_error, /planner broke/);
-  assert.equal(db.prepare("SELECT COUNT(*) FROM tracking_events WHERE package_id = 1").pluck().get(), 0);
+  assert.equal(await db.value("SELECT count(*) FROM tracking_events WHERE package_id = 1"), 0);
 
-  // Next run: the change is seen again and handed over once.
+  // Next run: the change is seen again and handed over once, with the transaction that holds it.
   const seen = [];
-  const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0, onChange: c => seen.push(c) });
-  assert.deepEqual(seen.map(c => [c.trackingNumber, c.from, c.to]), [["111", null, "OD"]]);
+  const onChange = async (tx, c) => {
+    seen.push([c.trackingNumber, c.from, c.to, (await repo.getPackage(tx, c.packageId)).status_code]);
+  };
+  const r = await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0, onChange });
+  assert.deepEqual(seen, [["111", null, "OD", "OD"]], "the hook sees the new status before the commit");
   assert.equal(r.changes.length, 1);
-  await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0, onChange: c => seen.push(c) });
+  await runTrackingCheck(db, fedex.client, { minIntervalMinutes: 0, onChange });
   assert.equal(seen.length, 1, "no change, no call");
 });
 
-test("checker stops tracking packages not delivered after maxAgeDays", async () => {
-  const db = dbWithPackages("111");
-  db.prepare("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z'").run();
+test("checker stops tracking packages not delivered after maxAgeDays", async t => {
+  const db = await dbWithPackages(t, "111");
+  await db.run("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z'");
   const r = await runTrackingCheck(db, fakeFedex().client, { minIntervalMinutes: 0, maxAgeDays: 30 });
   assert.equal(r.stopped, 1);
   assert.equal(r.checked, 0);
 });
 
-test("when the last undelivered package is stopped for age, the shipment's delivered message goes out", async () => {
-  const db = openDb(":memory:");
-  const sid = repo.upsertShipment(db, { pace_shipment_id: 1, job: "J1", customer_code: "MAIN01", email: "a@example.com" });
-  const delivered = repo.addPackage(db, sid, "111");
-  repo.recordTrackingStatus(db, delivered, { code: "DL", deliveredAt: new Date().toISOString() });
-  const lost = repo.addPackage(db, sid, "222"); // never found by FedEx
-  db.prepare("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?").run(lost);
+test("when the last undelivered package is stopped for age, the shipment's delivered message goes out", async t => {
+  const db = await testDb(t);
+  const sid = await repo.upsertShipment(db, { pace_shipment_id: 1, job: "J1", customer_code: "MAIN01", email: "a@example.com" });
+  const delivered = await repo.addPackage(db, sid, "111");
+  await repo.recordTrackingStatus(db, delivered, { code: "DL", deliveredAt: new Date().toISOString() });
+  const lost = await repo.addPackage(db, sid, "222"); // never found by FedEx
+  await db.run("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = $1", [lost]);
 
   const options = { emailEvents: DEFAULT_EVENTS, smsEvents: [] };
   const planned = [];
   const r = await runTrackingCheck(db, fakeFedex().client, { minIntervalMinutes: 0, maxAgeDays: 30,
-    onPackagesStopped: id => planned.push(...planCompletedDelivery(db, id, options)) });
+    onPackagesStopped: async (tx, id) => planned.push(...await planCompletedDelivery(tx, id, options)) });
   assert.equal(r.stopped, 1);
   assert.deepEqual(planned.map(p => `${p.event}/${p.channel}/${p.status}`), ["delivered/email/pending"]);
 });
 
-test("if the follow-up for stopped packages fails, they stay tracked and are tried again", async () => {
-  const db = dbWithPackages("111");
-  db.prepare("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z'").run();
+test("if the follow-up for stopped packages fails, they stay tracked and are tried again", async t => {
+  const db = await dbWithPackages(t, "111");
+  await db.run("UPDATE packages SET created_at = '2020-01-01T00:00:00.000Z'");
   const r = await runTrackingCheck(db, fakeFedex().client, { minIntervalMinutes: 0, maxAgeDays: 30,
     onPackagesStopped: () => { throw new Error("planner broke"); } });
   assert.equal(r.stopped, 0);
   assert.match(r.errors[0].error, /could not stop tracking: planner broke/);
-  assert.equal(repo.getPackages(db, 1)[0].active, 1);
+  assert.equal((await repo.getPackages(db, 1))[0].active, true);
 });

@@ -12,15 +12,19 @@ import { describePlanned, planCompletedDelivery } from "../notifications/planner
 const target = process.argv[2] || config.importDir;
 if (!process.argv[2]) mkdirSync(target, { recursive: true });
 
-const db = openDb(config.databaseFile);
+const db = await openDb(config.databaseUrl);
 const options = {
   // A voided label's number is stopped; if the shipment's other numbers are delivered, it is now.
-  onPackagesStopped: shipmentId => planCompletedDelivery(db, shipmentId, config.notifications),
+  onPackagesStopped: (tx, shipmentId) => planCompletedDelivery(tx, shipmentId, config.notifications),
 };
-const results = statSync(target).isDirectory()
-  ? importFolder(db, target, { ...options, settleSeconds: config.importSettleSeconds })
-  : [importFile(db, target, options)];
-db.close();
+let results;
+try {
+  results = statSync(target).isDirectory()
+    ? await importFolder(db, target, { ...options, settleSeconds: config.importSettleSeconds })
+    : [await importFile(db, target, options)];
+} finally {
+  await db.close();
+}
 
 if (results.length === 0) console.log(`No .xml files in ${target}`);
 let failed = 0;

@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openDb } from "../src/db/index.js";
 import * as repo from "../src/db/repo.js";
 import { DEFAULT_EVENTS } from "../src/notifications/events.js";
 import { planNotifications } from "../src/notifications/planner.js";
@@ -8,6 +7,7 @@ import { formatDate, formatDateTime, parseEmailAddresses, fedexTrackingUrl, esca
 import { renderEmail, trackerSteps, TEMPLATE_EVENTS } from "../src/email/templates.js";
 import { createSendGridClient, EmailSendError, mailBody } from "../src/email/sendgrid.js";
 import { runEmailSender, LEASE_MINUTES } from "../src/email/sender.js";
+import { secondConnection, testDb } from "./helpers/db.js";
 
 // ---------- formatting ----------
 
@@ -190,21 +190,32 @@ const SEND_OPTIONS = {
 };
 
 /** A shipment with one tracking number; step() records a FedEx status and queues its notifications. */
-function setup(fields = {}) {
-  const db = openDb(":memory:");
-  const shipmentId = repo.upsertShipment(db, {
+async function setup(t, fields = {}) {
+  const db = await testDb(t);
+  const shipmentId = await repo.upsertShipment(db, {
     pace_shipment_id: 1, job: "J100", customer_code: "MAIN01", email: "office@example.com",
     recipient_name: "Maple Grove Apartments", city: "Atlanta", state: "GA", ...fields,
   });
-  const packageId = repo.addPackage(db, shipmentId, "123456789012");
-  const step = (code, status = {}) => {
-    const from = repo.getPackage(db, packageId).status_code;
-    repo.recordTrackingStatus(db, packageId, { code, ...status });
+  const packageId = await repo.addPackage(db, shipmentId, "123456789012");
+  const step = async (code, status = {}) => {
+    const from = (await repo.getPackage(db, packageId)).status_code;
+    await repo.recordTrackingStatus(db, packageId, { code, ...status });
     return planNotifications(db, [{ packageId, shipmentId, trackingNumber: "123456789012", from, to: code, status: { code, ...status } }],
       { emailEvents: DEFAULT_EVENTS, smsEvents: DEFAULT_EVENTS });
   };
-  const emails = () => repo.notificationsForShipment(db, shipmentId).filter(n => n.channel === "email");
+  const emails = async () => (await repo.notificationsForShipment(db, shipmentId)).filter(n => n.channel === "email");
   return { db, shipmentId, packageId, step, emails };
+}
+
+/** A database with `count` shipments, each with one queued email (to o1@example.com, o2@…). */
+async function queuedEmails(t, count) {
+  const db = await testDb(t);
+  for (let i = 1; i <= count; i++) {
+    const id = await repo.upsertShipment(db, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
+    await repo.addPackage(db, id, `10000000000${i}`);
+    await repo.claimNotification(db, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
+  }
+  return db;
 }
 
 /** A mailer that records what it was asked to send. `reply(n)` may return a result or an Error. */
@@ -221,10 +232,10 @@ function fakeMailer(reply = n => ({ messageId: `msg-${n}` })) {
   };
 }
 
-test("a queued email is sent once and recorded; texts are left for the SMS sender", async () => {
-  const s = setup({ customer_code: "BILT01", mobile_phone: "4045550199" });
-  repo.mapCustomerCode(s.db, "BILT01", repo.getAccountByName(s.db, "Bilt").id);
-  s.step("IT");
+test("a queued email is sent once and recorded; texts are left for the SMS sender", async t => {
+  const s = await setup(t, { customer_code: "BILT01", mobile_phone: "4045550199" });
+  await repo.mapCustomerCode(s.db, "BILT01", (await repo.getAccountByName(s.db, "Bilt")).id);
+  await s.step("IT");
   const mailer = fakeMailer();
   const summary = await runEmailSender(s.db, mailer, SEND_OPTIONS);
   assert.equal(summary.sent, 1);
@@ -236,68 +247,72 @@ test("a queued email is sent once and recorded; texts are left for the SMS sende
   assert.deepEqual(m.categories, ["shipment-notification", "in_transit"]);
   assert.equal(m.from.email, "shipping@yourbenson.com");
 
-  const [email] = s.emails();
+  const [email] = await s.emails();
   assert.equal(email.status, "sent");
   assert.equal(email.provider_message_id, "msg-1");
   assert.equal(email.sent_to, "office@example.com");
   assert.equal(email.attempts, 1);
   assert.equal(email.claimed_at, null);
-  const sms = repo.notificationsForShipment(s.db, s.shipmentId).find(n => n.channel === "sms");
+  const sms = (await repo.notificationsForShipment(s.db, s.shipmentId)).find(n => n.channel === "sms");
   assert.equal(sms.status, "pending", "SMS untouched");
 
   assert.equal((await runEmailSender(s.db, mailer, SEND_OPTIONS)).considered, 0, "nothing left to send");
   assert.equal(mailer.sent.length, 1);
 });
 
-test("checked again before sending: deleted shipment, voided number, account settings changed", async () => {
-  const reason = async (change) => {
-    const s = setup();
-    s.step("IT");
-    change(s);
+test("checked again before sending: deleted shipment, voided number, account settings changed", async t => {
+  const reason = async change => {
+    const s = await setup(t);
+    await s.step("IT");
+    await change(s);
     const summary = await runEmailSender(s.db, fakeMailer(), SEND_OPTIONS);
     assert.equal(summary.sent, 0);
-    assert.equal(s.emails()[0].status, "skipped");
-    return s.emails()[0].error;
+    const [email] = await s.emails();
+    assert.equal(email.status, "skipped");
+    return email.error;
   };
-  assert.match(await reason(s => repo.upsertShipment(s.db, { ...repo.getShipment(s.db, s.shipmentId), deleted: 1 })),
+  const main = async s => (await repo.getAccountByName(s.db, "Main")).id;
+  assert.match(await reason(async s => repo.upsertShipment(s.db, { ...await repo.getShipment(s.db, s.shipmentId), deleted: true })),
     /deleted in Pace/);
   assert.match(await reason(s => repo.syncPackages(s.db, s.shipmentId, [])), /tracking number was removed or replaced/);
-  assert.match(await reason(s => repo.updateAccount(s.db, repo.getAccountByName(s.db, "Main").id, { emailEnabled: false })),
+  assert.match(await reason(async s => repo.updateAccount(s.db, await main(s), { emailEnabled: false })),
     /email to recipients is turned off for account Main/);
-  assert.match(await reason(s => repo.updateAccount(s.db, repo.getAccountByName(s.db, "Main").id, { emailEvents: "delivered" })),
+  assert.match(await reason(async s => repo.updateAccount(s.db, await main(s), { emailEvents: "delivered" })),
     /"in_transit" emails are turned off for account Main/);
 });
 
-test("the current address is used; several addresses in Pace all get it; a bad one is skipped", async () => {
-  const s = setup();
-  s.step("IT");
-  repo.upsertShipment(s.db, { ...repo.getShipment(s.db, s.shipmentId), email: "new@example.com; boss@example.com" });
+test("the current address is used; several addresses in Pace all get it; a bad one is skipped", async t => {
+  const s = await setup(t);
+  await s.step("IT");
+  await repo.upsertShipment(s.db, { ...await repo.getShipment(s.db, s.shipmentId), email: "new@example.com; boss@example.com" });
   const mailer = fakeMailer();
   await runEmailSender(s.db, mailer, SEND_OPTIONS);
   assert.deepEqual(mailer.sent[0].to, ["new@example.com", "boss@example.com"]);
-  assert.equal(s.emails()[0].sent_to, "new@example.com, boss@example.com");
-  assert.equal(s.emails()[0].recipient, "office@example.com", "the address known when queued is kept");
+  const [email] = await s.emails();
+  assert.equal(email.sent_to, "new@example.com, boss@example.com");
+  assert.equal(email.recipient, "office@example.com", "the address known when queued is kept");
 
-  const bad = setup();
-  bad.step("IT");
-  repo.upsertShipment(bad.db, { ...repo.getShipment(bad.db, bad.shipmentId), email: "front desk" });
+  const bad = await setup(t);
+  await bad.step("IT");
+  await repo.upsertShipment(bad.db, { ...await repo.getShipment(bad.db, bad.shipmentId), email: "front desk" });
   await runEmailSender(bad.db, fakeMailer(), SEND_OPTIONS);
-  assert.equal(bad.emails()[0].status, "skipped");
-  assert.equal(bad.emails()[0].error, "invalid email address: front, desk");
+  const [badEmail] = await bad.emails();
+  assert.equal(badEmail.status, "skipped");
+  assert.equal(badEmail.error, "invalid email address: front, desk");
 });
 
-test("static contacts: sent while active; skipped once removed, inactive, switched off or moved", async () => {
-  const run = async (change) => {
-    const s = setup({ customer_code: "BILT01" });
-    const bilt = repo.getAccountByName(s.db, "Bilt");
-    repo.mapCustomerCode(s.db, "BILT01", bilt.id);
-    const contactId = repo.addStaticContact(s.db, bilt.id, { name: "Pat Lee", email: "pat@example.com" });
-    s.step("IT");
-    change?.(s, contactId);
+test("static contacts: sent while active; skipped once removed, inactive, switched off or moved", async t => {
+  const run = async change => {
+    const s = await setup(t, { customer_code: "BILT01" });
+    const bilt = await repo.getAccountByName(s.db, "Bilt");
+    await repo.mapCustomerCode(s.db, "BILT01", bilt.id);
+    const contactId = await repo.addStaticContact(s.db, bilt.id, { name: "Pat Lee", email: "pat@example.com" });
+    await s.step("IT");
+    await change?.(s, contactId);
     const mailer = fakeMailer();
     await runEmailSender(s.db, mailer, SEND_OPTIONS);
-    const row = s.emails().find(n => n.audience === `contact:${contactId}`)
-      ?? s.emails().find(n => n.audience !== "recipient");
+    const emails = await s.emails();
+    const row = emails.find(n => n.audience === `contact:${contactId}`) ?? emails.find(n => n.audience !== "recipient");
     return { row, mailer };
   };
   const ok = await run();
@@ -313,140 +328,129 @@ test("static contacts: sent while active; skipped once removed, inactive, switch
   assert.match((await run(s => repo.unmapCustomerCode(s.db, "BILT01"))).row.error, /not on this shipment's account \(Main\)/);
 });
 
-test("an update already overtaken by a later one is skipped (both queued before the sender ran)", async () => {
-  const s = setup();
-  s.step("IT");
-  s.step("OD");
+test("an update already overtaken by a later one is skipped (both queued before the sender ran)", async t => {
+  const s = await setup(t);
+  await s.step("IT");
+  await s.step("OD");
   const mailer = fakeMailer();
   const summary = await runEmailSender(s.db, mailer, SEND_OPTIONS);
-  assert.deepEqual(s.emails().map(n => `${n.event}:${n.status}`), ["in_transit:skipped", "out_for_delivery:sent"]);
-  assert.match(s.emails()[0].error, /out of date: "out_for_delivery" is already sent or queued/);
+  const emails = await s.emails();
+  assert.deepEqual(emails.map(n => `${n.event}:${n.status}`), ["in_transit:skipped", "out_for_delivery:sent"]);
+  assert.match(emails[0].error, /out of date: "out_for_delivery" is already sent or queued/);
   assert.equal(summary.sent, 1);
 
-  const d = setup();
-  d.step("IT");
+  const d = await setup(t);
+  await d.step("IT");
   await runEmailSender(d.db, fakeMailer(), SEND_OPTIONS); // in transit sent
-  d.step("DE");
-  d.step("DL", { deliveredAt: new Date().toISOString() });
+  await d.step("DE");
+  await d.step("DL", { deliveredAt: new Date().toISOString() });
   await runEmailSender(d.db, fakeMailer(), SEND_OPTIONS);
-  assert.deepEqual(d.emails().map(n => `${n.event}:${n.status}`), ["in_transit:sent", "exception:skipped", "delivered:sent"]);
+  assert.deepEqual((await d.emails()).map(n => `${n.event}:${n.status}`), ["in_transit:sent", "exception:skipped", "delivered:sent"]);
 });
 
-test("an email that waited too long (sender off or down) is skipped, not sent late", async () => {
-  const s = setup();
-  s.step("IT");
-  s.db.prepare("UPDATE notifications SET created_at = ?").run(new Date(Date.now() - 50 * 3_600_000).toISOString());
+test("an email that waited too long (sender off or down) is skipped, not sent late", async t => {
+  const fiftyHoursAgo = () => new Date(Date.now() - 50 * 3_600_000).toISOString();
+  const s = await setup(t);
+  await s.step("IT");
+  await s.db.run("UPDATE notifications SET created_at = $1", [fiftyHoursAgo()]);
   await runEmailSender(s.db, fakeMailer(), SEND_OPTIONS);
-  assert.equal(s.emails()[0].status, "skipped");
-  assert.match(s.emails()[0].error, /waited 50 hours to be sent \(limit 48\), too late to send/);
+  const [email] = await s.emails();
+  assert.equal(email.status, "skipped");
+  assert.match(email.error, /waited 50 hours to be sent \(limit 48\), too late to send/);
 
-  const noLimit = setup();
-  noLimit.step("IT");
-  noLimit.db.prepare("UPDATE notifications SET created_at = ?").run(new Date(Date.now() - 50 * 3_600_000).toISOString());
+  const noLimit = await setup(t);
+  await noLimit.step("IT");
+  await noLimit.db.run("UPDATE notifications SET created_at = $1", [fiftyHoursAgo()]);
   await runEmailSender(noLimit.db, fakeMailer(), { ...SEND_OPTIONS, maxQueuedHours: 0 });
-  assert.equal(noLimit.emails()[0].status, "sent");
+  assert.equal((await noLimit.emails())[0].status, "sent");
 });
 
-test("a failed email resent from the admin console goes out even if it was queued long ago", async () => {
-  const s = setup();
-  s.step("IT");
-  const [n] = s.emails();
-  s.db.prepare("UPDATE notifications SET created_at = ?, status = 'failed', attempts = 5, error = 'HTTP 503' WHERE id = ?")
-    .run(new Date(Date.now() - 72 * 3_600_000).toISOString(), n.id);
-  assert.equal(repo.requeueNotification(s.db, n.id), true);
-  let [row] = s.emails();
+test("a failed email resent from the admin console goes out even if it was queued long ago", async t => {
+  const s = await setup(t);
+  await s.step("IT");
+  const [n] = await s.emails();
+  await s.db.run("UPDATE notifications SET created_at = $1, status = 'failed', attempts = 5, error = 'HTTP 503' WHERE id = $2",
+    [new Date(Date.now() - 72 * 3_600_000).toISOString(), n.id]);
+  assert.equal(await repo.requeueNotification(s.db, n.id), true);
+  let [row] = await s.emails();
   assert.deepEqual([row.status, row.attempts, row.error], ["pending", 0, null]);
   assert.ok(row.requeued_at, "resend time recorded");
-  assert.equal(repo.requeueNotification(s.db, n.id), false, "only a failed notification can be resent");
+  assert.equal(await repo.requeueNotification(s.db, n.id), false, "only a failed notification can be resent");
 
   await runEmailSender(s.db, fakeMailer(), SEND_OPTIONS);
-  [row] = s.emails();
+  [row] = await s.emails();
   assert.equal(row.status, "sent", "the 48 h limit counts from the resend, not from when it was first queued");
 });
 
-test("SendGrid busy or down: kept for the next run, failed after the last attempt, run stops after 3 in a row", async () => {
-  const s = setup();
-  s.step("IT");
+test("SendGrid busy or down: kept for the next run, failed after the last attempt, run stops after 3 in a row", async t => {
+  const s = await setup(t);
+  await s.step("IT");
   const busy = () => new EmailSendError("SendGrid did not accept the email (HTTP 503): no details", { kind: "transient", status: 503 });
   const summary = await runEmailSender(s.db, fakeMailer(busy), { ...SEND_OPTIONS, maxAttempts: 2 });
   assert.equal(summary.retrying, 1);
-  let [row] = s.emails();
+  let [row] = await s.emails();
   assert.equal(row.status, "pending");
   assert.equal(row.attempts, 1);
   assert.match(row.error, /HTTP 503/);
   assert.equal(row.claimed_at, null);
   await runEmailSender(s.db, fakeMailer(busy), { ...SEND_OPTIONS, maxAttempts: 2 });
-  [row] = s.emails();
+  [row] = await s.emails();
   assert.equal(row.status, "failed", "gave up after maxAttempts");
   assert.equal(row.attempts, 2);
 
   // Four shipments queued; SendGrid keeps failing: the run stops after three.
-  const db = openDb(":memory:");
-  for (let i = 1; i <= 4; i++) {
-    const id = repo.upsertShipment(db, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
-    repo.claimNotification(db, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
-    repo.addPackage(db, id, `10000000000${i}`);
-  }
+  const db = await queuedEmails(t, 4);
   const mailer = fakeMailer(busy);
   const run = await runEmailSender(db, mailer, SEND_OPTIONS);
   assert.equal(mailer.sent.length, 3);
   assert.match(run.aborted, /stopped after 3 failed sends in a row/);
-  assert.deepEqual(db.prepare("SELECT attempts FROM notifications ORDER BY id").pluck().all(), [1, 1, 1, 0]);
+  assert.deepEqual(await db.column("SELECT attempts FROM notifications ORDER BY id"), [1, 1, 1, 0]);
 });
 
-test("a refused message fails without retry and the run carries on; a bad API key stops the run untouched", async () => {
-  const db = openDb(":memory:");
-  for (let i = 1; i <= 2; i++) {
-    const id = repo.upsertShipment(db, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
-    repo.addPackage(db, id, `10000000000${i}`);
-    repo.claimNotification(db, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
-  }
+test("a refused message fails without retry and the run carries on; a bad API key stops the run untouched", async t => {
+  const db = await queuedEmails(t, 2);
   const refusedFirst = fakeMailer(n => (n === 1 ? new EmailSendError("bad address", { kind: "rejected", status: 400 }) : { messageId: "ok" }));
   const s1 = await runEmailSender(db, refusedFirst, SEND_OPTIONS);
   assert.equal(s1.failed, 1);
   assert.equal(s1.sent, 1);
-  assert.deepEqual(db.prepare("SELECT status FROM notifications ORDER BY id").pluck().all(), ["failed", "sent"]);
+  assert.deepEqual(await db.column("SELECT status FROM notifications ORDER BY id"), ["failed", "sent"]);
 
-  const db2 = openDb(":memory:");
-  for (let i = 1; i <= 2; i++) {
-    const id = repo.upsertShipment(db2, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
-    repo.addPackage(db2, id, `10000000000${i}`);
-    repo.claimNotification(db2, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
-  }
+  const db2 = await queuedEmails(t, 2);
   const badKey = fakeMailer(() => new EmailSendError("SendGrid refused the API key (HTTP 401)", { kind: "auth", status: 401 }));
   const s2 = await runEmailSender(db2, badKey, SEND_OPTIONS);
   assert.match(s2.aborted, /refused the API key/);
   assert.equal(badKey.sent.length, 1, "stopped at the first");
-  assert.deepEqual(db2.prepare("SELECT status || '/' || attempts || '/' || IFNULL(claimed_at, '-') FROM notifications ORDER BY id").pluck().all(),
-    ["pending/0/-", "pending/0/-"], "nothing counted against the emails");
+  assert.deepEqual(await db2.column(
+    "SELECT status || '/' || attempts || '/' || COALESCE(claimed_at::text, '-') FROM notifications ORDER BY id"),
+  ["pending/0/-", "pending/0/-"], "nothing counted against the emails");
 });
 
-test("test redirect: everything goes to the test address, the subject says who it was for", async () => {
-  const s = setup();
-  s.step("IT");
+test("test redirect: everything goes to the test address, the subject says who it was for", async t => {
+  const s = await setup(t);
+  await s.step("IT");
   const mailer = fakeMailer();
   await runEmailSender(s.db, mailer, { ...SEND_OPTIONS, redirectTo: "brandon@example.com" });
   assert.deepEqual(mailer.sent[0].to, ["brandon@example.com"]);
   assert.equal(mailer.sent[0].subject, "[TEST for office@example.com] Your Benson order #J100 is on its way");
-  assert.equal(s.emails()[0].sent_to, "brandon@example.com");
+  assert.equal((await s.emails())[0].sent_to, "brandon@example.com");
 });
 
-test("two senders at once: a fresh claim is respected, an abandoned one is taken over", async () => {
-  const s = setup();
-  s.step("IT");
+test("two senders at once: a fresh claim is respected, an abandoned one is taken over", async t => {
+  const s = await setup(t);
+  await s.step("IT");
   const now = Date.now();
-  s.db.prepare("UPDATE notifications SET claimed_at = ?").run(new Date(now - 60_000).toISOString());
+  await s.db.run("UPDATE notifications SET claimed_at = $1", [new Date(now - 60_000).toISOString()]);
   const mailer = fakeMailer();
   assert.equal((await runEmailSender(s.db, mailer, { ...SEND_OPTIONS, now })).considered, 0, "another sender is on it");
   assert.equal(mailer.sent.length, 0);
 
-  s.db.prepare("UPDATE notifications SET claimed_at = ?").run(new Date(now - (LEASE_MINUTES + 1) * 60_000).toISOString());
+  await s.db.run("UPDATE notifications SET claimed_at = $1", [new Date(now - (LEASE_MINUTES + 1) * 60_000).toISOString()]);
   assert.equal((await runEmailSender(s.db, mailer, { ...SEND_OPTIONS, now })).sent, 1, "claim older than the lease: sender crashed");
 });
 
-test("dry run and SendGrid sandbox change nothing; limit caps a run", async () => {
-  const s = setup();
-  s.step("IT");
+test("dry run and SendGrid sandbox change nothing; limit caps a run", async t => {
+  const s = await setup(t);
+  await s.step("IT");
   const mailer = fakeMailer();
   const dry = await runEmailSender(s.db, mailer, { mode: "dry-run" });
   assert.equal(mailer.sent.length, 0, "dry run sends nothing");
@@ -456,25 +460,21 @@ test("dry run and SendGrid sandbox change nothing; limit caps a run", async () =
   const sandbox = await runEmailSender(s.db, mailer, { ...SEND_OPTIONS, mode: "sandbox" });
   assert.equal(mailer.sent.length, 1, "sandbox calls SendGrid");
   assert.equal(sandbox.results[0].status, "accepted by SendGrid sandbox");
-  assert.equal(s.emails()[0].status, "pending", "still queued");
-  assert.equal(s.emails()[0].attempts, 0);
+  const [email] = await s.emails();
+  assert.equal(email.status, "pending", "still queued");
+  assert.equal(email.attempts, 0);
 
-  const db = openDb(":memory:");
-  for (let i = 1; i <= 3; i++) {
-    const id = repo.upsertShipment(db, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
-    repo.addPackage(db, id, `10000000000${i}`);
-    repo.claimNotification(db, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
-  }
+  const db = await queuedEmails(t, 3);
   assert.equal((await runEmailSender(db, fakeMailer(), { ...SEND_OPTIONS, limit: 2 })).sent, 2);
-  assert.equal(repo.countNotifications(db, "email", "pending"), 1);
+  assert.equal(await repo.countNotifications(db, "email", "pending"), 1);
 });
 
-test("exception email shows where it went wrong and FedEx's reason", async () => {
-  const s = setup();
-  s.step("IT");
-  s.step("OD");
+test("exception email shows where it went wrong and FedEx's reason", async t => {
+  const s = await setup(t);
+  await s.step("IT");
+  await s.step("OD");
   await runEmailSender(s.db, fakeMailer(), SEND_OPTIONS);
-  s.step("DE", { description: "Customer not available or business closed" });
+  await s.step("DE", { description: "Customer not available or business closed" });
   const mailer = fakeMailer();
   await runEmailSender(s.db, mailer, SEND_OPTIONS);
   assert.equal(mailer.sent.length, 1);
@@ -482,19 +482,15 @@ test("exception email shows where it went wrong and FedEx's reason", async () =>
   assert.match(mailer.sent[0].text, /\[x\] Out for delivery  \[!\] Delivered/, "problem shown at the delivery step");
 });
 
-test("two senders running at the same time never send the same email twice", async () => {
-  const db = openDb(":memory:");
-  for (let i = 1; i <= 3; i++) {
-    const id = repo.upsertShipment(db, { pace_shipment_id: i, job: `J${i}`, email: `o${i}@example.com` });
-    repo.addPackage(db, id, `10000000000${i}`);
-    repo.claimNotification(db, { shipmentId: id, event: "in_transit", channel: "email", recipient: `o${i}@example.com` });
-  }
+test("two senders running at the same time never send the same email twice", async t => {
+  const db = await queuedEmails(t, 3);
+  const other = await secondConnection(t, db); // the second sender is another process
   // Each send takes a moment, so the two runs interleave: both start with the same list of emails.
   const sent = [];
-  const mailer = { async send(m) { sent.push(m.to[0]); await new Promise(r => setImmediate(r)); return { messageId: "x" }; } };
-  const [a, b] = await Promise.all([runEmailSender(db, mailer, SEND_OPTIONS), runEmailSender(db, mailer, SEND_OPTIONS)]);
+  const mailer = { async send(m) { sent.push(m.to[0]); await new Promise(r => setTimeout(r, 20)); return { messageId: "x" }; } };
+  const [a, b] = await Promise.all([runEmailSender(db, mailer, SEND_OPTIONS), runEmailSender(other, mailer, SEND_OPTIONS)]);
   assert.deepEqual(sent.sort(), ["o1@example.com", "o2@example.com", "o3@example.com"]);
   assert.equal(a.sent + b.sent, 3);
   assert.ok(a.sent > 0 && b.sent > 0, "both runs did some of the work");
-  assert.equal(repo.countNotifications(db, "email", "sent"), 3);
+  assert.equal(await repo.countNotifications(db, "email", "sent"), 3);
 });

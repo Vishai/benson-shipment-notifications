@@ -16,10 +16,14 @@
     "admin": "node --env-file-if-exists=.env src/admin/cli.js",
     "admin:user": "node --env-file-if-exists=.env src/admin/users.js",
     "fedex:test": "node --env-file=.env scripts/fedex-track-test.mjs",
-    "test": "node --test \"test/**/*.test.js\""
+    "db:local": "node scripts/local-postgres.mjs",
+    "test": "node test/run.mjs"
   },
   "dependencies": {
-    "better-sqlite3": "^12.11.1",
-    "fast-xml-parser": "^5.12.1"
+    "fast-xml-parser": "^5.12.1",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "embedded-postgres": "^16.16.0-beta.19"
   }
 }

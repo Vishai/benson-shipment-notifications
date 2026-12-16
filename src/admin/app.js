@@ -52,7 +52,7 @@ class FormError extends Error {}
 
 /**
  * @param {object} options
- * @param {import('better-sqlite3').Database} options.db
+ * @param {import('../db/index.js').Db} options.db
  * @param {object} options.settings { sessionHours, cookieSecure, emailMode, redirectTo,
  *   defaults: { email: string[], sms: string[] }, trackMinIntervalMinutes }
  * @param {() => number} [options.now] clock (tests)
@@ -84,84 +84,88 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
     if (wait) {
       return html(res, 429, views.loginPage({ username, next, error: `Too many failed sign-ins. Try again in ${wait} minute(s).` }));
     }
-    const user = auth.checkCredentials(db, username, form.get("password") ?? "");
+    const user = await auth.checkCredentials(db, username, form.get("password") ?? "");
     if (!user) {
       throttle.fail(ip, username, now());
-      auth.logAction(db, { username: username.slice(0, 64) || "(empty)" }, "Sign-in failed", `from ${ip}`);
+      await auth.logAction(db, { username: username.slice(0, 64) || "(empty)" }, "Sign-in failed", `from ${ip}`);
       return html(res, 401, views.loginPage({ username, next, error: "Wrong username or password." }));
     }
     throttle.succeed(ip, username);
-    const { token } = auth.createSession(db, user.id, { hours: settings.sessionHours, at: now() });
-    auth.logAction(db, user, "Signed in", `from ${ip}`);
+    const { token } = await auth.createSession(db, user.id, { hours: settings.sessionHours, at: now() });
+    await auth.logAction(db, user, "Signed in", `from ${ip}`);
     res.setHeader("Set-Cookie", sessionCookie(token, settings.sessionHours * 3600));
     return redirect(res, next);
   }, { open: true });
 
-  route("POST", /^\/logout$/, ({ res, session }) => {
-    auth.deleteSession(db, session.id);
+  route("POST", /^\/logout$/, async ({ res, session }) => {
+    await auth.deleteSession(db, session.id);
     res.setHeader("Set-Cookie", sessionCookie("", 0));
     return redirect(res, "/login");
   });
 
   route("GET", /^\/me$/, ({ res, page }) => html(res, 200, views.mePage({ ...page })));
 
-  route("POST", /^\/me\/password$/, ({ res, form, session, page }) => {
-    const user = auth.getUser(db, session.user_id);
+  route("POST", /^\/me\/password$/, async ({ res, form, session, page }) => {
+    const user = await auth.getUser(db, session.user_id);
     try {
       if (!auth.verifyPassword(form.get("current") ?? "", user.password_hash)) throw new FormError("The current password is wrong.");
       if ((form.get("password") ?? "") !== (form.get("password2") ?? "")) throw new FormError("The two new passwords don't match.");
-      auth.setPassword(db, user.id, form.get("password"), { keepSessionId: session.id });
+      await auth.setPassword(db, user.id, form.get("password"), { keepSessionId: session.id });
     } catch (err) {
       return html(res, 400, views.mePage({ ...page, error: formMessage(err) }));
     }
-    auth.logAction(db, session, "Changed own password");
+    await auth.logAction(db, session, "Changed own password");
     return redirect(res, "/me?done=password");
   });
 
   // ---------- dashboard ----------
-  route("GET", /^\/$/, ({ res, page }) => {
+  route("GET", /^\/$/, async ({ res, page }) => {
     const at = now();
-    const d = queries.dashboard(db, { at });
+    const [d, unmapped, log] = await Promise.all([
+      queries.dashboard(db, { at }), queries.unmappedCustomerCodes(db, 20), auth.recentLog(db, 10),
+    ]);
     return html(res, 200, views.dashboardPage({
       ...page, d, at, settings: { emailMode: settings.emailMode, redirectTo: settings.redirectTo },
-      warnings: healthWarnings(d, settings, at),
-      unmapped: queries.unmappedCustomerCodes(db, 20),
-      log: auth.recentLog(db, 10),
+      warnings: healthWarnings(d, settings, at), unmapped, log,
     }));
   });
 
   // ---------- accounts ----------
-  const accountsPage = (page, extra = {}) => views.accountsPage({
-    ...page, accounts: repo.listAccounts(db), codeCounts: queries.codeCounts(db),
-    contactCounts: queries.contactCounts(db), defaults: settings.defaults, ...extra,
-  });
+  const accountsPage = async (page, extra = {}) => {
+    const [accounts, codeCounts, contactCounts] = await Promise.all([
+      repo.listAccounts(db), queries.codeCounts(db), queries.contactCounts(db),
+    ]);
+    return views.accountsPage({ ...page, accounts, codeCounts, contactCounts, defaults: settings.defaults, ...extra });
+  };
 
-  route("GET", /^\/accounts$/, ({ res, page }) => html(res, 200, accountsPage(page)));
+  route("GET", /^\/accounts$/, async ({ res, page }) => html(res, 200, await accountsPage(page)));
 
-  route("POST", /^\/accounts$/, ({ res, form, session, page }) => {
+  route("POST", /^\/accounts$/, async ({ res, form, session, page }) => {
     const name = text(form, "name", 100), notes = text(form, "notes", 500);
     let id;
     try {
       if (!name) throw new FormError("Give the account a name.");
-      id = repo.createAccount(db, { name, notes });
+      id = await repo.createAccount(db, { name, notes });
     } catch (err) {
-      return html(res, 400, accountsPage(page, { error: formMessage(err, { unique: `An account named "${name}" already exists.` }), form: { name, notes } }));
+      return html(res, 400, await accountsPage(page, { error: formMessage(err, { unique: `An account named "${name}" already exists.` }), form: { name, notes } }));
     }
-    auth.logAction(db, session, "Added account", name);
+    await auth.logAction(db, session, "Added account", name);
     return redirect(res, `/accounts/${id}?done=account-created`);
   });
 
-  const accountPage = (page, account, extra = {}) => views.accountPage({
-    ...page, account, codes: queries.codeShipmentCounts(db, account.id),
-    contacts: repo.listStaticContacts(db, account.id), unmapped: queries.unmappedCustomerCodes(db, 200),
-    defaults: settings.defaults, ...extra,
-  });
-  const findAccount = id => repo.getAccount(db, Number(id)) ?? notFound("No such account.");
+  const accountPage = async (page, account, extra = {}) => {
+    const [codes, contacts, unmapped] = await Promise.all([
+      queries.codeShipmentCounts(db, account.id), repo.listStaticContacts(db, account.id),
+      queries.unmappedCustomerCodes(db, 200),
+    ]);
+    return views.accountPage({ ...page, account, codes, contacts, unmapped, defaults: settings.defaults, ...extra });
+  };
+  const findAccount = async id => (await repo.getAccount(db, Number(id))) ?? notFound("No such account.");
 
-  route("GET", /^\/accounts\/(\d+)$/, ({ res, page, params }) => html(res, 200, accountPage(page, findAccount(params[0]))));
+  route("GET", /^\/accounts\/(\d+)$/, async ({ res, page, params }) => html(res, 200, await accountPage(page, await findAccount(params[0]))));
 
-  route("POST", /^\/accounts\/(\d+)$/, ({ res, form, session, page, params }) => {
-    const account = findAccount(params[0]);
+  route("POST", /^\/accounts\/(\d+)$/, async ({ res, form, session, page, params }) => {
+    const account = await findAccount(params[0]);
     const fields = {
       name: text(form, "name", 100), notes: text(form, "notes", 500),
       emailEnabled: form.has("email_enabled"), smsEnabled: form.has("sms_enabled"),
@@ -170,52 +174,52 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
     if (form.has("is_default")) fields.isDefault = true;
     try {
       if (!fields.name) throw new FormError("The account needs a name.");
-      repo.updateAccount(db, account.id, fields);
+      await repo.updateAccount(db, account.id, fields);
     } catch (err) {
-      return html(res, 400, accountPage(page, account, { error: formMessage(err, { unique: `An account named "${fields.name}" already exists.` }) }));
+      return html(res, 400, await accountPage(page, account, { error: formMessage(err, { unique: `An account named "${fields.name}" already exists.` }) }));
     }
-    const saved = repo.getAccount(db, account.id);
-    auth.logAction(db, session, "Changed account rules", `${saved.name}: ${describeRules(saved, settings.defaults)}`);
+    const saved = await repo.getAccount(db, account.id);
+    await auth.logAction(db, session, "Changed account rules", `${saved.name}: ${describeRules(saved, settings.defaults)}`);
     return redirect(res, `/accounts/${account.id}?done=saved`);
   });
 
-  route("POST", /^\/accounts\/(\d+)\/codes$/, ({ res, form, session, page, params }) => {
-    const account = findAccount(params[0]);
+  route("POST", /^\/accounts\/(\d+)\/codes$/, async ({ res, form, session, page, params }) => {
+    const account = await findAccount(params[0]);
     const code = text(form, "code", 50);
-    if (!code) return html(res, 400, accountPage(page, account, { error: "Type a customer code." }));
-    const current = queries.accountOfCode(db, code);
+    if (!code) return html(res, 400, await accountPage(page, account, { error: "Type a customer code." }));
+    const current = await queries.accountOfCode(db, code);
     if (current?.id === account.id) return redirect(res, `/accounts/${account.id}?done=code-already`);
-    repo.mapCustomerCode(db, code, account.id);
-    auth.logAction(db, session, "Linked customer code", `${code} → ${account.name}${current ? ` (moved from ${current.name})` : ""}`);
+    await repo.mapCustomerCode(db, code, account.id);
+    await auth.logAction(db, session, "Linked customer code", `${code} → ${account.name}${current ? ` (moved from ${current.name})` : ""}`);
     return redirect(res, `/accounts/${account.id}?done=code-linked`);
   });
 
-  route("POST", /^\/accounts\/(\d+)\/codes\/remove$/, ({ res, form, session, params }) => {
-    const account = findAccount(params[0]);
+  route("POST", /^\/accounts\/(\d+)\/codes\/remove$/, async ({ res, form, session, params }) => {
+    const account = await findAccount(params[0]);
     const code = text(form, "code", 50);
-    if (queries.accountOfCode(db, code)?.id === account.id) {
-      repo.unmapCustomerCode(db, code);
-      auth.logAction(db, session, "Removed customer code", `${code} from ${account.name}`);
+    if ((await queries.accountOfCode(db, code))?.id === account.id) {
+      await repo.unmapCustomerCode(db, code);
+      await auth.logAction(db, session, "Removed customer code", `${code} from ${account.name}`);
     }
     return redirect(res, `/accounts/${account.id}?done=code-removed`);
   });
 
-  route("POST", /^\/accounts\/(\d+)\/contacts$/, ({ res, form, session, page, params }) => {
-    const account = findAccount(params[0]);
+  route("POST", /^\/accounts\/(\d+)\/contacts$/, async ({ res, form, session, page, params }) => {
+    const account = await findAccount(params[0]);
     let fields, id;
     try {
       fields = contactFields(form, { withEvents: false });
-      id = repo.addStaticContact(db, account.id, fields);
+      id = await repo.addStaticContact(db, account.id, fields);
     } catch (err) {
-      return html(res, 400, accountPage(page, account, { error: formMessage(err) }));
+      return html(res, 400, await accountPage(page, account, { error: formMessage(err) }));
     }
-    auth.logAction(db, session, "Added static contact", `${fields.name} to ${account.name} (${contactSummary(fields)})`);
+    await auth.logAction(db, session, "Added static contact", `${fields.name} to ${account.name} (${contactSummary(fields)})`);
     return redirect(res, `/accounts/${account.id}?done=contact-added#contact-${id}`);
   });
 
-  route("GET", /^\/accounts\/(\d+)\/delete$/, ({ res, page, params }) => {
-    const account = findAccount(params[0]);
-    if (account.isDefault) return html(res, 400, accountPage(page, account, { error: "The default account can't be deleted." }));
+  route("GET", /^\/accounts\/(\d+)\/delete$/, async ({ res, page, params }) => {
+    const account = await findAccount(params[0]);
+    if (account.isDefault) return html(res, 400, await accountPage(page, account, { error: "The default account can't be deleted." }));
     return html(res, 200, views.confirmPage({
       ...page, title: `Delete ${account.name}?`, button: "Delete account",
       message: `This deletes the account "${account.name}", its customer code links and its static contacts. Its shipments will follow the default account's rules. Notification history is kept.`,
@@ -223,42 +227,42 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
     }));
   });
 
-  route("POST", /^\/accounts\/(\d+)\/delete$/, ({ res, form, session, page, params }) => {
-    const account = findAccount(params[0]);
+  route("POST", /^\/accounts\/(\d+)\/delete$/, async ({ res, form, session, page, params }) => {
+    const account = await findAccount(params[0]);
     if (form.get("confirm") !== "yes") return redirect(res, `/accounts/${account.id}`);
     try {
-      repo.deleteAccount(db, account.id);
+      await repo.deleteAccount(db, account.id);
     } catch (err) {
-      return html(res, 400, accountPage(page, account, { error: formMessage(err) }));
+      return html(res, 400, await accountPage(page, account, { error: formMessage(err) }));
     }
-    auth.logAction(db, session, "Deleted account", account.name);
+    await auth.logAction(db, session, "Deleted account", account.name);
     return redirect(res, "/accounts?done=account-deleted");
   });
 
   // ---------- static contacts ----------
-  const findContact = id => repo.getStaticContact(db, Number(id)) ?? notFound("No such contact.");
-  const contactPage = (page, contact, extra = {}) => views.contactPage({
-    ...page, contact, account: repo.getAccount(db, contact.accountId), defaults: settings.defaults, ...extra,
+  const findContact = async id => (await repo.getStaticContact(db, Number(id))) ?? notFound("No such contact.");
+  const contactPage = async (page, contact, extra = {}) => views.contactPage({
+    ...page, contact, account: await repo.getAccount(db, contact.accountId), defaults: settings.defaults, ...extra,
   });
 
-  route("GET", /^\/contacts\/(\d+)$/, ({ res, page, params }) => html(res, 200, contactPage(page, findContact(params[0]))));
+  route("GET", /^\/contacts\/(\d+)$/, async ({ res, page, params }) => html(res, 200, await contactPage(page, await findContact(params[0]))));
 
-  route("POST", /^\/contacts\/(\d+)$/, ({ res, form, session, page, params }) => {
-    const contact = findContact(params[0]);
+  route("POST", /^\/contacts\/(\d+)$/, async ({ res, form, session, page, params }) => {
+    const contact = await findContact(params[0]);
     let fields;
     try {
       fields = contactFields(form, { withEvents: true });
-      repo.updateStaticContact(db, contact.id, fields);
+      await repo.updateStaticContact(db, contact.id, fields);
     } catch (err) {
-      return html(res, 400, contactPage(page, contact, { error: formMessage(err) }));
+      return html(res, 400, await contactPage(page, contact, { error: formMessage(err) }));
     }
-    const account = repo.getAccount(db, contact.accountId);
-    auth.logAction(db, session, "Changed static contact", `${fields.name} (${account.name}): ${contactSummary(fields)}`);
+    const account = await repo.getAccount(db, contact.accountId);
+    await auth.logAction(db, session, "Changed static contact", `${fields.name} (${account.name}): ${contactSummary(fields)}`);
     return redirect(res, `/contacts/${contact.id}?done=contact-saved`);
   });
 
-  route("GET", /^\/contacts\/(\d+)\/delete$/, ({ res, page, params }) => {
-    const contact = findContact(params[0]);
+  route("GET", /^\/contacts\/(\d+)\/delete$/, async ({ res, page, params }) => {
+    const contact = await findContact(params[0]);
     return html(res, 200, views.confirmPage({
       ...page, title: `Delete ${contact.name}?`, button: "Delete contact",
       message: `${contact.name} will stop getting notifications. Their notification history is kept.`,
@@ -266,52 +270,52 @@ export function createAdminApp({ db, settings, now = () => Date.now(), throttle 
     }));
   });
 
-  route("POST", /^\/contacts\/(\d+)\/delete$/, ({ res, form, session, params }) => {
-    const contact = findContact(params[0]);
+  route("POST", /^\/contacts\/(\d+)\/delete$/, async ({ res, form, session, params }) => {
+    const contact = await findContact(params[0]);
     if (form.get("confirm") !== "yes") return redirect(res, `/contacts/${contact.id}`);
-    const account = repo.getAccount(db, contact.accountId);
-    repo.deleteStaticContact(db, contact.id);
-    auth.logAction(db, session, "Deleted static contact", `${contact.name} (${account?.name ?? ""})`);
+    const account = await repo.getAccount(db, contact.accountId);
+    await repo.deleteStaticContact(db, contact.id);
+    await auth.logAction(db, session, "Deleted static contact", `${contact.name} (${account?.name ?? ""})`);
     return redirect(res, `/accounts/${contact.accountId}?done=contact-deleted`);
   });
 
   // ---------- activity, shipments, resend ----------
-  route("GET", /^\/activity$/, ({ res, url, page }) => {
+  route("GET", /^\/activity$/, async ({ res, url, page }) => {
     const filters = {
       status: url.searchParams.get("status") ?? "", channel: url.searchParams.get("channel") ?? "",
       q: (url.searchParams.get("q") ?? "").slice(0, 100),
     };
-    const result = queries.activity(db, { ...filters, page: url.searchParams.get("page") });
+    const result = await queries.activity(db, { ...filters, page: url.searchParams.get("page") });
     return html(res, 200, views.activityPage({ ...page, filters, result, backUrl: url.pathname + url.search }));
   });
 
-  route("GET", /^\/shipments\/(\d+)$/, ({ res, page, params }) => {
-    const detail = queries.shipmentDetail(db, Number(params[0])) ?? notFound("No such shipment.");
+  route("GET", /^\/shipments\/(\d+)$/, async ({ res, page, params }) => {
+    const detail = (await queries.shipmentDetail(db, Number(params[0]))) ?? notFound("No such shipment.");
     return html(res, 200, views.shipmentPage({
-      ...page, detail, account: repo.accountForCustomerCode(db, detail.shipment.customer_code),
+      ...page, detail, account: await repo.accountForCustomerCode(db, detail.shipment.customer_code),
     }));
   });
 
-  route("POST", /^\/notifications\/(\d+)\/resend$/, ({ res, form, session, params }) => {
-    const n = repo.getNotification(db, Number(params[0])) ?? notFound("No such notification.");
-    const ok = repo.requeueNotification(db, n.id);
+  route("POST", /^\/notifications\/(\d+)\/resend$/, async ({ res, form, session, params }) => {
+    const n = (await repo.getNotification(db, Number(params[0]))) ?? notFound("No such notification.");
+    const ok = await repo.requeueNotification(db, n.id);
     if (ok) {
-      const s = repo.getShipment(db, n.shipment_id);
-      auth.logAction(db, session, "Resent notification", `${n.channel} "${n.event}" for job ${s?.job ?? "?"} (${n.audience})`);
+      const s = await repo.getShipment(db, n.shipment_id);
+      await auth.logAction(db, session, "Resent notification", `${n.channel} "${n.event}" for job ${s?.job ?? "?"} (${n.audience})`);
     }
     const back = safeBack(form.get("back"));
     return redirect(res, `${back}${back.includes("?") ? "&" : "?"}done=${ok ? "resent" : "not-resent"}`);
   });
 
   // ---------- admin log ----------
-  route("GET", /^\/log$/, ({ res, page }) => html(res, 200, views.logPage({ ...page, entries: auth.recentLog(db, 200) })));
+  route("GET", /^\/log$/, async ({ res, page }) => html(res, 200, views.logPage({ ...page, entries: await auth.recentLog(db, 200) })));
 
   // ---------- request handling ----------
   return async function handle(req, res) {
     let session = null;
     try {
       const url = new URL(req.url, "http://admin.local");
-      session = auth.getSession(db, parseCookies(req.headers.cookie)[COOKIE], { at: now() });
+      session = await auth.getSession(db, parseCookies(req.headers.cookie)[COOKIE], { at: now() });
       const method = req.method === "HEAD" ? "GET" : req.method;
       const matches = routes.filter(r => r.pattern.test(url.pathname));
       const r = matches.find(m => m.method === method);
@@ -445,7 +449,7 @@ function contactFields(form, { withEvents }) {
 
 function formMessage(err, { unique } = {}) {
   if (err instanceof FormError) return err.message;
-  if (unique && /UNIQUE constraint failed/.test(err.message)) return unique;
+  if (unique && err.code === "23505") return unique; // PostgreSQL: unique constraint violated
   if (/password must be|username is|already exists|default account|Make another account/i.test(err.message)) return err.message;
   console.error("[admin] unexpected form error:", err);
   return "That couldn't be saved. Check the values and try again.";

@@ -11,48 +11,49 @@ import * as repo from "../db/repo.js";
 import { eventForStatus, PROGRESS } from "./events.js";
 
 /**
- * @param {import("better-sqlite3").Database} db
+ * @param {import("../db/index.js").Db} db the database, or the caller's transaction (tx)
  * @param {object[]} changes from runTrackingCheck(): { shipmentId, trackingNumber, to, status? }
  * @param {{ emailEvents: string[], smsEvents: string[], maxEventAgeHours?: number, now?: number }} options
  *   emailEvents / smsEvents: app default events, used when an account doesn't list its own
  *   maxEventAgeHours: a FedEx status older than this when first seen is recorded as skipped,
  *     not sent (first import of old shipments, catching up after downtime). 0 = no limit.
- * @returns {object[]} one entry per notification decided:
+ * @returns {Promise<object[]>} one entry per notification decided:
  *   { notificationId, shipmentId, trackingNumber, event, channel, audience, contactId,
  *     recipient, status, reason }
  *   status: 'pending' (queued to send) or 'skipped' (recorded, not sent, with a reason)
  */
-export function planNotifications(db, changes, options) {
+export async function planNotifications(db, changes, options) {
   const { emailEvents, smsEvents, maxEventAgeHours = 0, now = Date.now() } = options;
   const planned = [];
-  db.transaction(() => {
+  // Inside a caller's transaction (tx), this runs in it.
+  await db.tx(async tx => {
     for (const change of changes) {
       const event = eventForStatus(change.to);
       if (!event) continue;
 
       // A number no longer tracked (label voided, carrier changed) announces nothing.
-      if (change.packageId != null && !repo.getPackage(db, change.packageId)?.active) continue;
-      const shipment = repo.getShipment(db, change.shipmentId);
+      if (change.packageId != null && !(await repo.getPackage(tx, change.packageId))?.active) continue;
+      const shipment = await repo.getShipment(tx, change.shipmentId);
       if (!shipment || shipment.deleted) continue;
       // With several tracking numbers, "delivered" waits until all of them are delivered.
-      if (event === "delivered" && repo.undeliveredPackageCount(db, shipment.id) > 0) continue;
+      if (event === "delivered" && await repo.undeliveredPackageCount(tx, shipment.id) > 0) continue;
 
-      const account = repo.accountForCustomerCode(db, shipment.customer_code);
+      const account = await repo.accountForCustomerCode(tx, shipment.customer_code);
       if (!account) continue; // no default account configured: nothing to send
 
       const stale = staleReason(change.status?.at, maxEventAgeHours, now);
-      for (const a of audiences(db, account, shipment, { emailEvents, smsEvents })) {
+      for (const a of await audiences(tx, account, shipment, { emailEvents, smsEvents })) {
         if (!a.enabled || !a.events.includes(event)) continue;
-        if (isBehind(event, repo.notifiedEvents(db, shipment.id, a.channel, a.audience))) continue;
+        if (isBehind(event, await repo.notifiedEvents(tx, shipment.id, a.channel, a.audience))) continue;
 
-        const id = repo.claimNotification(db, {
+        const id = await repo.claimNotification(tx, {
           shipmentId: shipment.id, event, channel: a.channel, audience: a.audience,
           contactId: a.contactId, recipient: a.recipient,
         });
         if (id == null) continue; // already sent or queued: the duplicate guard
 
         const reason = stale ?? (a.recipient ? null : a.missing);
-        if (reason) repo.markNotificationSkipped(db, id, reason);
+        if (reason) await repo.markNotificationSkipped(tx, id, reason);
         planned.push({
           notificationId: id, shipmentId: shipment.id, trackingNumber: change.trackingNumber,
           event, channel: a.channel, audience: a.audience, contactId: a.contactId,
@@ -60,7 +61,7 @@ export function planNotifications(db, changes, options) {
         });
       }
     }
-  }).immediate(); // inside a caller's transaction this is a savepoint
+  });
   return planned;
 }
 
@@ -70,10 +71,10 @@ export function planNotifications(db, changes, options) {
  * TRACK_MAX_AGE_DAYS). If every number still tracked is delivered, "delivered" goes out, timed
  * by the latest delivery (so the age limit still applies). The duplicate guard stops repeats.
  * @param {object} options as for planNotifications
- * @returns {object[]} as planNotifications
+ * @returns {Promise<object[]>} as planNotifications
  */
-export function planCompletedDelivery(db, shipmentId, options) {
-  const tracked = repo.getPackages(db, shipmentId).filter(p => p.active);
+export async function planCompletedDelivery(db, shipmentId, options) {
+  const tracked = (await repo.getPackages(db, shipmentId)).filter(p => p.active);
   if (!tracked.length || tracked.some(p => !p.delivered_at)) return [];
   const time = p => Date.parse(p.delivered_at) || 0;
   const last = tracked.reduce((a, b) => (time(b) > time(a) ? b : a));
@@ -90,7 +91,7 @@ export function describePlanned(p) {
 }
 
 /** Everyone a shipment's notifications can go to, one entry per person and channel. */
-function audiences(db, account, shipment, defaults) {
+async function audiences(db, account, shipment, defaults) {
   const accountEmailEvents = account.emailEvents ?? defaults.emailEvents;
   const accountSmsEvents = account.smsEvents ?? defaults.smsEvents;
   const list = [
@@ -99,7 +100,7 @@ function audiences(db, account, shipment, defaults) {
     { audience: "recipient", contactId: null, channel: "sms", enabled: account.smsEnabled,
       events: accountSmsEvents, recipient: shipment.mobile_phone, missing: "no mobile number" },
   ];
-  for (const c of repo.listStaticContacts(db, account.id, { activeOnly: true })) {
+  for (const c of await repo.listStaticContacts(db, account.id, { activeOnly: true })) {
     const audience = repo.contactAudience(c.id);
     list.push(
       { audience, contactId: c.id, channel: "email", enabled: c.emailEnabled,
